@@ -4,6 +4,7 @@ import type { CookieJar } from "../../proxy/cookie-jar.js";
 import type { ProxyPool } from "../../proxy/proxy-pool.js";
 import { markFallbackUsed } from "../../auth/fallback-state.js";
 import { acquireAccount } from "./account-acquisition.js";
+import type { AccountSlotOwner } from "./account-acquisition.js";
 import { buildProxyFallbackRetryPlan } from "./proxy-fallback-retry-plan.js";
 import type { ErrorAction } from "./proxy-error-handler.js";
 import { buildCodexApi } from "./proxy-handler-utils.js";
@@ -34,6 +35,8 @@ export interface PrepareProxyFallbackAccountRetryOptions {
   decision: RetryDecision;
   cookieJar?: CookieJar;
   proxyPool?: ProxyPool;
+  /** The request the fallback account's slot belongs to. */
+  owner?: AccountSlotOwner;
   log?: (message: string) => void;
 }
 
@@ -49,6 +52,7 @@ export function prepareProxyFallbackAccountRetry(
     decision,
     cookieJar,
     proxyPool,
+    owner,
     log = console.log,
   } = options;
   const excludeEntryIds = [...triedEntryIds];
@@ -65,7 +69,7 @@ export function prepareProxyFallbackAccountRetry(
     return fallbackPlan;
   }
 
-  const retry = acquireAccount(accountPool, model, excludeEntryIds, tag, undefined, serviceTier);
+  const retry = acquireAccount(accountPool, model, excludeEntryIds, tag, undefined, serviceTier, owner);
   if (!retry) {
     return {
       action: "respond",

@@ -118,12 +118,14 @@ describe("retryNonStreamingEmptyResponse", () => {
       rawResponse: response,
     });
     expect(pool.recordEmptyResponse).toHaveBeenCalledWith("entry-1");
-    expect(pool.release).toHaveBeenCalledWith("entry-1", { input_tokens: 7, output_tokens: 0 });
+    expect(pool.release).toHaveBeenCalledWith("entry-1", { input_tokens: 7, output_tokens: 0 }, released);
     expect(restoreImplicitResumeRequest).toHaveBeenCalledOnce();
     expect(pool.acquire).toHaveBeenCalledWith({
       model: "codex-model",
       excludeIds: undefined,
       preferredEntryId: undefined,
+      owner: released,
+      ownerLabel: expect.stringContaining("rid=rid-1234"),
     });
     expect(buildCodexApiMock).toHaveBeenCalledWith(
       "token-2",
@@ -171,7 +173,7 @@ describe("retryNonStreamingEmptyResponse", () => {
       message: "Codex returned an empty response and no other accounts are available for retry",
     });
     expect(pool.recordEmptyResponse).toHaveBeenCalledWith("entry-1");
-    expect(pool.release).toHaveBeenCalledWith("entry-1", { input_tokens: 1, output_tokens: 0 });
+    expect(pool.release).toHaveBeenCalledWith("entry-1", { input_tokens: 1, output_tokens: 0 }, expect.any(Set));
     expect(buildCodexApiMock).not.toHaveBeenCalled();
     expect(recordProxyEgressLogMock).not.toHaveBeenCalled();
   });
@@ -206,7 +208,7 @@ describe("retryNonStreamingEmptyResponse", () => {
       status: 422,
       message: err.message,
     });
-    expect(pool.release).toHaveBeenCalledWith("entry-2", undefined);
+    expect(pool.release).toHaveBeenCalledWith("entry-2", undefined, expect.any(Set));
     expect(recordProxyEgressLogMock).toHaveBeenCalledWith({
       requestId: "rid-123456",
       request,
@@ -243,7 +245,7 @@ describe("retryNonStreamingEmptyResponse", () => {
       logWarn: vi.fn(),
     })).rejects.toBe(err);
 
-    expect(pool.release).toHaveBeenCalledWith("entry-2", undefined);
+    expect(pool.release).toHaveBeenCalledWith("entry-2", undefined, expect.any(Set));
     expect(recordProxyEgressLogMock).toHaveBeenCalledWith({
       requestId: "rid-123456",
       request,

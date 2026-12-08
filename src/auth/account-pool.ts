@@ -12,7 +12,7 @@ import { AccountRegistry } from "./account-registry.js";
 import { AccountLifecycle } from "./account-lifecycle.js";
 import { isServingFromCredits } from "./quota-skip.js";
 import type { AccountPersistence, PersistenceLoadHealth } from "./account-persistence.js";
-import type { AccountCapacitySummary, AccountConcurrencySnapshot } from "./account-lifecycle.js";
+import type { AccountCapacitySummary, AccountConcurrencySnapshot, AcquireSlotOwner } from "./account-lifecycle.js";
 import type { CodexTokenMetadata } from "./token-metadata.js";
 import type { RotationStrategyName } from "./rotation-strategy.js";
 import type {
@@ -97,7 +97,20 @@ export class AccountPool {
 
   // ── Lifecycle (acquire/release) ───────────────────────────────────
 
-  acquire(options?: { model?: string; serviceTier?: string | null; excludeIds?: string[]; preferredEntryId?: string }): AcquiredAccount | null {
+  /**
+   * Take a slot on an account. Pass `owner` (an object kept for the request's
+   * lifetime) and hand the same object to {@link release} so the request frees
+   * its own slot; `ownerLabel` names the request if the slot is later
+   * auto-released as stale.
+   */
+  acquire(
+    options?: {
+      model?: string;
+      serviceTier?: string | null;
+      excludeIds?: string[];
+      preferredEntryId?: string;
+    } & AcquireSlotOwner,
+  ): AcquiredAccount | null {
     return this.lifecycle.acquire(options);
   }
 
@@ -113,12 +126,13 @@ export class AccountPool {
       image_request_attempted?: boolean;
       image_request_succeeded?: boolean;
     },
+    owner?: object,
   ): void {
-    this.lifecycle.release(entryId, usage);
+    this.lifecycle.release(entryId, usage, owner);
   }
 
-  releaseWithoutCounting(entryId: string): void {
-    this.lifecycle.releaseWithoutCounting(entryId);
+  releaseWithoutCounting(entryId: string, owner?: object): void {
+    this.lifecycle.releaseWithoutCounting(entryId, owner);
   }
 
   /** Fast check: is there at least one active account not in the exclude list? */

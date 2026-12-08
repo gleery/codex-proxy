@@ -240,7 +240,7 @@ describe("proxy-handler recovery & defense", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   it("retries implicit continuity recovery at most once", async () => {

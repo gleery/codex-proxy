@@ -17,7 +17,7 @@ import type {
   ResponseMetadata,
   UsageHint,
 } from "./proxy-handler-types.js";
-import { releaseAccount, acquireAccount } from "./account-acquisition.js";
+import { releaseAccount, acquireAccount, formatSlotOwnerLabel } from "./account-acquisition.js";
 import { toErrorStatus } from "./proxy-error-handler.js";
 import { annotateImageGenOutcome, buildCodexApi, stripCodexErrorPrefix } from "./proxy-handler-utils.js";
 import { createResponseMetadataCollector } from "./response-metadata-collector.js";
@@ -291,7 +291,15 @@ export async function retryNonStreamingEmptyResponse(
   releaseAccount(accountPool, currentEntryId, annotateUsageCost(req.model, annotateImageGenOutcome(collectErr.usage, req.expectsImageGen)), released);
   restoreImplicitResumeRequest?.();
 
-  const acquired = acquireAccount(accountPool, req.codexRequest.model, undefined, tag, undefined, req.codexRequest.service_tier);
+  const acquired = acquireAccount(
+    accountPool,
+    req.codexRequest.model,
+    undefined,
+    tag,
+    undefined,
+    req.codexRequest.service_tier,
+    { released, label: formatSlotOwnerLabel(tag, requestId) },
+  );
   if (!acquired) {
     return {
       action: "respond",

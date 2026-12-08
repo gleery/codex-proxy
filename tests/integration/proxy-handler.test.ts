@@ -171,6 +171,7 @@ function createMockAccountPool(overrides: Record<string, unknown> = {}) {
   return {
     acquire: vi.fn(() => ({ entryId: "e1", token: "tok", accountId: "acc1" })),
     release: vi.fn(),
+    releaseWithoutCounting: vi.fn(),
     markRateLimited: vi.fn(),
     applyRateLimit429: vi.fn(),
     suspendCreditFallback: vi.fn().mockReturnValue(false),
@@ -407,7 +408,7 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   it("records non-streaming response affinity metadata from collectTranslator", async () => {
@@ -509,7 +510,7 @@ describe("proxy-handler integration", () => {
     const res = await app.request("/test", { method: "POST" });
     expect(res.status).toBe(413);
     expect(createSpy).not.toHaveBeenCalled();
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
 
     const body = await res.json();
     expect(body).toMatchObject({
@@ -574,7 +575,7 @@ describe("proxy-handler integration", () => {
       502,
       "Codex API error (0): error sending request for url",
     );
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   // 4. CodexApiError 429 → markRateLimited with parsed retryAfterSec + fallback to next account
@@ -611,7 +612,10 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e2", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
+    // The 429 already counted the request; the failed account's slot is freed before the switch.
+    expect(accountPool.releaseWithoutCounting).toHaveBeenCalledWith("e1", expect.any(Set));
+    expect(vi.mocked(accountPool.release).mock.calls.map((call) => call[0])).not.toContain("e1");
   });
 
   it("attributes WebSocket rate-limit callback updates to the failed account before fallback", async () => {
@@ -664,7 +668,7 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e2", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   // 4b. 429 with no resets_in_seconds → retryAfterSec undefined
@@ -758,7 +762,7 @@ describe("proxy-handler integration", () => {
     const body = await res.json();
     expect(body.error).toBe("api_error");
     expect(body.status).toBe(400);
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   it("releases model-not-supported account before retrying a fallback account", async () => {
@@ -788,17 +792,21 @@ describe("proxy-handler integration", () => {
       model: "codex",
       excludeIds: undefined,
       preferredEntryId: undefined,
+      owner: expect.any(Set),
+      ownerLabel: expect.stringMatching(/^rid=/),
     });
     expect(accountPool.acquire).toHaveBeenNthCalledWith(2, {
       model: "codex",
       excludeIds: ["e1"],
       preferredEntryId: undefined,
+      owner: expect.any(Set),
+      ownerLabel: expect.stringMatching(/^rid=/),
     });
-    expect(accountPool.release).toHaveBeenNthCalledWith(1, "e1", undefined);
+    expect(accountPool.release).toHaveBeenNthCalledWith(1, "e1", undefined, expect.any(Set));
     expect(accountPool.release).toHaveBeenNthCalledWith(2, "e2", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   // 5b. CodexApiError 403 (non-CF) → marks banned, tries fallback
@@ -916,12 +924,14 @@ describe("proxy-handler integration", () => {
     expect(body.message).toContain("Cloudflare challenge");
 
     expect(accountPool.markStatus).not.toHaveBeenCalled();
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
     expect(accountPool.hasAvailableAccounts).toHaveBeenCalledWith(["e1"]);
     expect(accountPool.acquire).toHaveBeenNthCalledWith(2, {
       model: "codex",
       excludeIds: ["e1"],
       preferredEntryId: undefined,
+      owner: expect.any(Set),
+      ownerLabel: expect.stringMatching(/^rid=/),
     });
     expect(getCfChallengeCooldown("e1")?.delaySeconds).toBe(10);
   });
@@ -940,7 +950,7 @@ describe("proxy-handler integration", () => {
 
     const body = await res.json();
     expect(body.error).toBe("api_error");
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   // 7. Non-CodexApiError → re-thrown (500)
@@ -955,7 +965,7 @@ describe("proxy-handler integration", () => {
     const res = await app.request("/test", { method: "POST" });
     // Hono returns 500 for unhandled exceptions
     expect(res.status).toBe(500);
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   it("formats non-Codex collect errors with embedded upstream HTTP status", async () => {
@@ -978,7 +988,7 @@ describe("proxy-handler integration", () => {
       message,
     });
     expect(fmt.formatError).toHaveBeenCalledWith(503, message);
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   // 8b. Upstream premature close → 504, no cross-account retry
@@ -1006,7 +1016,7 @@ describe("proxy-handler integration", () => {
     expect(collectCallCount).toBe(1);
     expect(acquireCount).toBe(1);
     expect(accountPool.recordEmptyResponse).not.toHaveBeenCalled();
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   // 8. Empty response retry (non-streaming) → account switch, second succeeds
@@ -1055,11 +1065,11 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 1,
       output_tokens: 0,
-    });
+    }, expect.any(Set));
     expect(accountPool.release).toHaveBeenCalledWith("e2", {
       input_tokens: 5,
       output_tokens: 15,
-    });
+    }, expect.any(Set));
   });
 
   it("attributes collect CodexApiError after EmptyResponseError retry to the new account", async () => {
@@ -1097,8 +1107,8 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 1,
       output_tokens: 0,
-    });
-    expect(accountPool.release).toHaveBeenCalledWith("e2", undefined);
+    }, expect.any(Set));
+    expect(accountPool.release).toHaveBeenCalledWith("e2", undefined, expect.any(Set));
   });
 
   // 9. Empty response retries exhausted → 502
@@ -1170,7 +1180,7 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 1,
       output_tokens: 0,
-    });
+    }, expect.any(Set));
   });
 
   // 11. Account released on success (non-streaming)
@@ -1185,7 +1195,7 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e1", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   // 12. Account released on error (CodexApiError path — non-401/403/429)
@@ -1200,7 +1210,7 @@ describe("proxy-handler integration", () => {
     await app.request("/test", { method: "POST" });
 
     expect(accountPool.release).toHaveBeenCalledTimes(1);
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
   });
 
   // 13. 401 token invalidation → marks expired, tries next account
@@ -1230,7 +1240,7 @@ describe("proxy-handler integration", () => {
     expect(accountPool.release).toHaveBeenCalledWith("e2", {
       input_tokens: 10,
       output_tokens: 20,
-    });
+    }, expect.any(Set));
   });
 
   // 14. 401 with no fallback account → returns 401
@@ -1460,11 +1470,13 @@ describe("proxy-handler integration", () => {
     // e1 should have been verified, found to be limit_reached, released, and we fall back to e2
     expect(usageCalls).toBe(1);
     expect(responseCalls).toBe(1); // e2 succeeds
-    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("e1", undefined, expect.any(Set));
     expect(accountPool.acquire).toHaveBeenNthCalledWith(2, {
       model: "codex",
       excludeIds: ["e1"],
       preferredEntryId: undefined,
+      owner: expect.any(Set),
+      ownerLabel: expect.stringMatching(/^rid=/),
     });
   });
 });

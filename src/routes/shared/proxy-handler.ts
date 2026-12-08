@@ -26,7 +26,8 @@ import { getServiceTierAccountRule, getModelServiceTierOverride } from "../../au
 import { CodexApi, CodexApiError, PreviousResponseWebSocketError } from "../../proxy/codex-api.js";
 import { toQuota } from "../../auth/quota-utils.js";
 import { markFallbackUsed } from "../../auth/fallback-state.js";
-import { acquireAccount, releaseAccount } from "./account-acquisition.js";
+import { acquireAccount, formatSlotOwnerLabel, releaseAccount } from "./account-acquisition.js";
+import type { AccountSlotOwner } from "./account-acquisition.js";
 import { handleCodexApiError } from "./proxy-error-handler.js";
 import { handleStreaming } from "./streaming-handler.js";
 import { handleNonStreaming } from "./non-streaming-handler.js";
@@ -160,6 +161,7 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
   });
 
   const released = new Set<string>();
+  const slotOwner: AccountSlotOwner = { released, label: formatSlotOwnerLabel(fmt.tag, requestId) };
   const verifiedExcludeIds: string[] = [];
 
   // ── Safety-policy quarantine ──
@@ -190,7 +192,7 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
   }
 
   // Single acquire call — preferredEntryId is a hint, not a hard requirement
-  let acquired = acquireAccount(accountPool, req.codexRequest.model, undefined, fmt.tag, sessionContext.preferredEntryId ?? undefined, req.codexRequest.service_tier);
+  let acquired = acquireAccount(accountPool, req.codexRequest.model, undefined, fmt.tag, sessionContext.preferredEntryId ?? undefined, req.codexRequest.service_tier, slotOwner);
   if (!acquired) {
     return respondNoAccountOrFallback(options, req, fmt, tierRestricted);
   }
@@ -229,7 +231,7 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
             return respondNoAccountOrFallback(options, req, fmt, tierRestricted);
           }
 
-          acquired = acquireAccount(accountPool, req.codexRequest.model, verifiedExcludeIds, fmt.tag, sessionContext.preferredEntryId ?? undefined, req.codexRequest.service_tier);
+          acquired = acquireAccount(accountPool, req.codexRequest.model, verifiedExcludeIds, fmt.tag, sessionContext.preferredEntryId ?? undefined, req.codexRequest.service_tier, slotOwner);
           if (!acquired) {
             return respondNoAccountOrFallback(options, req, fmt, tierRestricted);
           }
@@ -503,7 +505,10 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
           throw err;
 
         case "implicit_resume_replay": {
-          if (!implicitResume.replayFullInputAfterError(err)) throw err;
+          if (!implicitResume.replayFullInputAfterError(err)) {
+            releaseAccount(accountPool, entryId, annotateImageGenOutcome(undefined, req.expectsImageGen), released);
+            throw err;
+          }
           stripAndRetryDone = true;
           const staleId = sessionContext.implicitPrevRespId;
           const continuityReason = err instanceof PreviousResponseWebSocketError
@@ -592,6 +597,7 @@ export async function handleProxyRequest(options: HandleProxyRequestOptions): Pr
             serviceTier: req.codexRequest.service_tier,
             triedEntryIds, tag: fmt.tag,
             decision, released,
+            slotOwnerLabel: slotOwner.label,
             restoreImplicitResumeRequest: implicitResume.restore,
             modelRetried,
             expectsImageGen: req.expectsImageGen,

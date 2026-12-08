@@ -9,6 +9,7 @@ import { createValidJwt } from "@helpers/jwt.js";
 import { createMockConfig } from "@helpers/config.js";
 import { setConfigForTesting, resetConfigForTesting } from "@src/config.js";
 import { AccountPool } from "@src/auth/account-pool.js";
+import { acquireAccount, releaseAccount, releaseAccountSlot } from "@src/routes/shared/account-acquisition.js";
 
 vi.mock("@src/models/model-store.js", () => ({
   getModelPlanTypes: vi.fn(() => []),
@@ -303,6 +304,125 @@ describe("per-account concurrent request slots", () => {
       });
 
       vi.useRealTimers();
+    });
+  });
+  describe("owned slots", () => {
+    beforeEach(() => {
+      setConfigForTesting(createMockConfig({ auth: { max_concurrent_per_account: 2 } }));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it("reclaims a leaked slot after the TTL even while other requests keep cycling", () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { pool, entryIds } = createPool(1);
+
+      // A request takes a slot and never releases it.
+      const leaker = {};
+      expect(pool.acquire({ owner: leaker, ownerLabel: "rid=leak0001 Codex" })).not.toBeNull();
+
+      // Steady traffic: one request per minute acquires and releases its own slot.
+      // Releasing "the oldest slot" used to free the leaked one instead and hand
+      // the leak a fresh timestamp each minute, so it never aged out.
+      for (let minute = 0; minute < 6; minute++) {
+        vi.advanceTimersByTime(60 * 1000);
+        const owner = {};
+        const acquired = pool.acquire({ owner, ownerLabel: `rid=req0000${minute} Codex` });
+        expect(acquired).not.toBeNull();
+        pool.release(acquired!.entryId, undefined, owner);
+      }
+
+      vi.advanceTimersByTime(1000);
+      expect(pool.getConcurrencySnapshot()[0]?.active).toBe(0);
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(0);
+      const staleLog = warn.mock.calls.map((args) => String(args[0])).find((m) => m.includes("stale slot"));
+      expect(staleLog).toContain("Auto-releasing 1 stale slot(s)");
+      expect(staleLog).toMatch(/rid=leak0001 Codex held 36\ds/);
+    });
+
+    it("release frees the caller's own slot, not the oldest one", () => {
+      const { pool, entryIds } = createPool(1);
+      const first = {};
+      const second = {};
+      pool.acquire({ owner: first });
+      pool.acquire({ owner: second });
+
+      pool.release(entryIds[0], undefined, second);
+      pool.release(entryIds[0], undefined, second);
+
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(1);
+      pool.release(entryIds[0], undefined, first);
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(0);
+    });
+
+    it("a late release after the slot was reclaimed does not free another request's slot", () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { pool, entryIds } = createPool(1);
+      const longRunning = {};
+      pool.acquire({ owner: longRunning });
+
+      vi.advanceTimersByTime(6 * 60 * 1000);
+      const fresh = {};
+      expect(pool.acquire({ owner: fresh })).not.toBeNull(); // reclaims longRunning's slot
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(1);
+
+      pool.release(entryIds[0], undefined, longRunning);
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(1);
+    });
+
+    it("an unowned release only frees unowned slots", () => {
+      const { pool, entryIds } = createPool(1);
+      pool.acquire({ owner: {} });
+      pool.acquire({});
+
+      pool.releaseWithoutCounting(entryIds[0]);
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(1);
+      pool.releaseWithoutCounting(entryIds[0]);
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(1);
+    });
+  });
+
+  describe("request release guard", () => {
+    beforeEach(() => {
+      setConfigForTesting(createMockConfig({ auth: { max_concurrent_per_account: 1 } }));
+    });
+
+    it("frees the slot when a request lands on an account it already released", () => {
+      // Empty-response retry re-acquires without exclusions, so with one account
+      // the retry lands on the account the request just released.
+      const { pool, entryIds } = createPool(1);
+      const released = new Set<string>();
+      const owner = { released, label: "rid=abcd1234 Test" };
+
+      const first = acquireAccount(pool, "gpt-5.4", undefined, "Test", undefined, undefined, owner);
+      expect(first?.entryId).toBe(entryIds[0]);
+      releaseAccount(pool, entryIds[0], undefined, released);
+
+      const retry = acquireAccount(pool, "gpt-5.4", undefined, "Test", undefined, undefined, owner);
+      expect(retry?.entryId).toBe(entryIds[0]);
+      releaseAccount(pool, entryIds[0], undefined, released);
+      releaseAccount(pool, entryIds[0], undefined, released); // duplicate release stays a no-op
+
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(0);
+      expect(pool.acquire({})).not.toBeNull();
+    });
+
+    it("releaseAccountSlot frees the slot without counting and makes the later release a no-op", () => {
+      const { pool, entryIds } = createPool(1);
+      const released = new Set<string>();
+      acquireAccount(pool, "gpt-5.4", undefined, "Test", undefined, undefined, { released });
+      const before = pool.getEntry(entryIds[0])?.usage.request_count;
+
+      releaseAccountSlot(pool, entryIds[0], released);
+      releaseAccount(pool, entryIds[0], { input_tokens: 5 }, released);
+
+      expect(pool.getActiveSlotCount(entryIds[0])).toBe(0);
+      expect(pool.getEntry(entryIds[0])?.usage.request_count).toBe(before);
     });
   });
 });

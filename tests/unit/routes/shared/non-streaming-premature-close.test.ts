@@ -80,7 +80,7 @@ describe("handleNonStreamingPrematureClose", () => {
       detail: err.message,
       fallback: false,
     });
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(released.has("entry-1")).toBe(true);
   });
 
@@ -108,7 +108,7 @@ describe("handleNonStreamingPrematureClose", () => {
       output_tokens: 0,
       image_request_attempted: true,
       image_request_succeeded: false,
-    });
+    }, expect.any(Set));
   });
 
   it("keeps the release idempotent when the account was already released", () => {

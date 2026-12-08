@@ -120,7 +120,7 @@ describe("handleStreaming", () => {
       image_output_tokens: 4,
       image_request_attempted: true,
       image_request_succeeded: true,
-    });
+    }, expect.any(Set));
     expect(affinityMap.lookup("resp_stream")).toBe("entry-stream");
     expect(affinityMap.lookupConversationId("resp_stream")).toBe("conversation-stream");
     expect(affinityMap.lookupTurnState("resp_stream")).toBeNull();

@@ -17,7 +17,8 @@ import type { UpstreamRouter } from "../proxy/upstream-router.js";
 import { supportsCodexAuxiliaryJson } from "../proxy/upstream-adapter.js";
 import { parseModelName, resolveModelId, isRequestableModel } from "../models/model-store.js";
 import { handleDirectRequest } from "./shared/direct-request-handler.js";
-import { acquireAccount, releaseAccount } from "./shared/account-acquisition.js";
+import { acquireAccount, formatSlotOwnerLabel, releaseAccount, releaseAccountSlot } from "./shared/account-acquisition.js";
+import type { AccountSlotOwner } from "./shared/account-acquisition.js";
 import { handleCodexApiError } from "./shared/proxy-error-handler.js";
 import { staggerIfNeeded } from "./shared/proxy-stagger.js";
 import { withRetry } from "../utils/retry.js";
@@ -162,8 +163,9 @@ export async function handleCompact(
   const TAG = "Compact";
   const triedEntryIds: string[] = [];
   const released = new Set<string>();
+  const slotOwner: AccountSlotOwner = { released, label: formatSlotOwnerLabel(TAG, c.get("requestId")) };
 
-  const acquired = acquireAccount(accountPool, modelId, undefined, TAG, undefined, serviceTier);
+  const acquired = acquireAccount(accountPool, modelId, undefined, TAG, undefined, serviceTier, slotOwner);
   if (!acquired) {
     c.status(503);
     return c.json(formatResponsesError(503, "No available accounts. All accounts are expired or rate-limited."));
@@ -206,11 +208,15 @@ export async function handleCompact(
         return c.json(formatResponsesError(decision.status, decision.message));
       }
 
+      // The retry always moves to another account; free this one's slot
+      // (without recording a request when the decision already accounted for it).
       if (decision.releaseBeforeRetry) {
         releaseAccount(accountPool, entryId, annotateUsageCost(modelId, compactImageFailedUsage), released);
+      } else {
+        releaseAccountSlot(accountPool, entryId, released);
       }
 
-      const retry = acquireAccount(accountPool, modelId, triedEntryIds, TAG, undefined, serviceTier);
+      const retry = acquireAccount(accountPool, modelId, triedEntryIds, TAG, undefined, serviceTier, slotOwner);
       if (!retry) {
         const status = decision.status as StatusCode;
         c.status(status);

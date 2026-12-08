@@ -41,7 +41,7 @@ describe("handleNonStreamingCollectFailure", () => {
       status: 503,
       message: "collect failed after HTTP/2 503",
     });
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(released.has("entry-1")).toBe(true);
   });
 
@@ -65,7 +65,7 @@ describe("handleNonStreamingCollectFailure", () => {
       output_tokens: 0,
       image_request_attempted: true,
       image_request_succeeded: false,
-    });
+    }, expect.any(Set));
   });
 
   it("keeps release idempotent while still returning the response plan", () => {

@@ -34,9 +34,36 @@ export interface AccountConcurrencySnapshot {
   max: number;
 }
 
+/**
+ * One in-flight request holding a slot on an account.
+ *
+ * `owner` identifies the request that took the slot (any object the caller
+ * keeps for the request's lifetime — the proxy routes use their per-request
+ * release guard), so release frees that exact slot instead of whichever slot
+ * happens to be oldest. Releasing "the oldest" let a request that never
+ * released hand its age to every newer slot on the account: the stale-slot TTL
+ * then never fired while traffic kept flowing, and leaked slots piled up until
+ * the pool reported no capacity.
+ */
+interface AccountSlot {
+  acquiredAt: number;
+  owner?: object;
+  /** Short diagnostic label (request id / route) logged if the slot goes stale. */
+  label?: string;
+}
+
+export interface AcquireSlotOwner {
+  /** Identity of the request taking the slot; pass the same object to release. */
+  owner?: object;
+  /** Diagnostic label logged if the slot is auto-released as stale. */
+  ownerLabel?: string;
+}
+
+const MAX_STALE_LABELS_LOGGED = 5;
+
 export class AccountLifecycle {
-  /** Per-account active slot timestamps. Each entry = one in-flight request. */
-  private acquireLocks: Map<string, number[]> = new Map();
+  /** Per-account active slots. Each entry = one in-flight request. */
+  private acquireLocks: Map<string, AccountSlot[]> = new Map();
   private strategy: RotationStrategy;
   private rotationState: RotationState = { roundRobinIndex: 0 };
   private registry: AccountRegistry;
@@ -50,30 +77,45 @@ export class AccountLifecycle {
     return this.acquireLocks.get(entryId)?.length ?? 0;
   }
 
-  private pushSlot(entryId: string): void {
+  private pushSlot(entryId: string, owner?: object, label?: string): void {
+    const slot: AccountSlot = { acquiredAt: Date.now() };
+    if (owner) slot.owner = owner;
+    if (label) slot.label = label;
     const slots = this.acquireLocks.get(entryId);
     if (slots) {
-      slots.push(Date.now());
+      slots.push(slot);
     } else {
-      this.acquireLocks.set(entryId, [Date.now()]);
+      this.acquireLocks.set(entryId, [slot]);
     }
   }
 
-  private popSlot(entryId: string): void {
+  /**
+   * Free one slot on `entryId`: the slot `owner` took, else the oldest slot
+   * taken without an owner (callers that never pass one). Another request's
+   * owned slot is never freed, so a release whose slot is already gone —
+   * cleared by a status change or reclaimed as stale — cannot hide a leak.
+   */
+  private popSlot(entryId: string, owner?: object): void {
     const slots = this.acquireLocks.get(entryId);
     if (!slots) return;
-    slots.shift();
+    let idx = owner ? slots.findIndex((slot) => slot.owner === owner) : -1;
+    if (idx < 0) idx = slots.findIndex((slot) => slot.owner === undefined);
+    if (idx < 0) return;
+    slots.splice(idx, 1);
     if (slots.length === 0) this.acquireLocks.delete(entryId);
   }
 
   private cleanupStaleSlots(nowMs: number): void {
-    // Auto-release stale slots (slots are chronological — if oldest is fresh, all are)
     for (const [id, slots] of this.acquireLocks) {
-      if (nowMs - slots[0] <= ACQUIRE_LOCK_TTL_MS) continue;
-      const fresh = slots.filter((ts) => nowMs - ts <= ACQUIRE_LOCK_TTL_MS);
-      const staleCount = slots.length - fresh.length;
+      const stale = slots.filter((slot) => nowMs - slot.acquiredAt > ACQUIRE_LOCK_TTL_MS);
+      if (stale.length === 0) continue;
+      const fresh = slots.filter((slot) => nowMs - slot.acquiredAt <= ACQUIRE_LOCK_TTL_MS);
+      const holders = stale
+        .slice(0, MAX_STALE_LABELS_LOGGED)
+        .map((slot) => `${slot.label ?? "unlabeled"} held ${Math.round((nowMs - slot.acquiredAt) / 1000)}s`);
+      if (stale.length > MAX_STALE_LABELS_LOGGED) holders.push(`+${stale.length - MAX_STALE_LABELS_LOGGED} more`);
       console.warn(
-        `[AccountPool] Auto-releasing ${staleCount} stale slot(s) for ${id}`,
+        `[AccountPool] Auto-releasing ${stale.length} stale slot(s) for ${id}: ${holders.join(", ")}`,
       );
       if (fresh.length === 0) {
         this.acquireLocks.delete(id);
@@ -83,7 +125,14 @@ export class AccountLifecycle {
     }
   }
 
-  acquire(options?: { model?: string; serviceTier?: string | null; excludeIds?: string[]; preferredEntryId?: string }): AcquiredAccount | null {
+  acquire(
+    options?: {
+      model?: string;
+      serviceTier?: string | null;
+      excludeIds?: string[];
+      preferredEntryId?: string;
+    } & AcquireSlotOwner,
+  ): AcquiredAccount | null {
     const nowMs = Date.now();
     const now = new Date(nowMs);
 
@@ -175,8 +224,8 @@ export class AccountLifecycle {
       selected = this.strategy.select(candidates, this.rotationState);
     }
     const prevSlots = this.acquireLocks.get(selected.id);
-    const prevSlotMs = prevSlots?.[prevSlots.length - 1] ?? null;
-    this.pushSlot(selected.id);
+    const prevSlotMs = prevSlots?.[prevSlots.length - 1]?.acquiredAt ?? null;
+    this.pushSlot(selected.id, options?.owner, options?.ownerLabel);
     return {
       entryId: selected.id,
       token: selected.token,
@@ -198,13 +247,14 @@ export class AccountLifecycle {
       image_request_attempted?: boolean;
       image_request_succeeded?: boolean;
     },
+    owner?: object,
   ): void {
-    this.popSlot(entryId);
+    this.popSlot(entryId, owner);
     this.registry.recordUsage(entryId, usage);
   }
 
-  releaseWithoutCounting(entryId: string): void {
-    this.popSlot(entryId);
+  releaseWithoutCounting(entryId: string, owner?: object): void {
+    this.popSlot(entryId, owner);
   }
 
   /** Live per-account slot usage for dashboards. */
@@ -276,7 +326,7 @@ export class AccountLifecycle {
     const result: Array<{ planType: string; entryId: string; token: string; accountId: string | null }> = [];
     for (const [plan, group] of byPlan) {
       const selected = this.strategy.select(group, this.rotationState);
-      this.pushSlot(selected.id);
+      this.pushSlot(selected.id, undefined, "model-fetch");
       result.push({
         planType: plan,
         entryId: selected.id,

@@ -62,7 +62,7 @@ describe("handleNonStreamingEmptyResponseExhausted", () => {
       status: 502,
       message: "Codex returned empty responses across all available accounts",
     });
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(released.has("entry-1")).toBe(true);
     expect(logWarn).toHaveBeenCalledWith(
       "[OpenAI] Account entry-1 (user@example.test) | Empty response (attempt 3/3), all retries exhausted",
@@ -94,7 +94,7 @@ describe("handleNonStreamingEmptyResponseExhausted", () => {
       output_tokens: 0,
       image_request_attempted: true,
       image_request_succeeded: false,
-    });
+    }, expect.any(Set));
   });
 
   it("keeps release idempotent while still recording the exhausted empty response", () => {
