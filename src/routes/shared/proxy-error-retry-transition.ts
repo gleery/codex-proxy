@@ -2,7 +2,7 @@ import type { AccountPool } from "../../auth/account-pool.js";
 import type { CodexApi } from "../../proxy/codex-api.js";
 import type { CookieJar } from "../../proxy/cookie-jar.js";
 import type { ProxyPool } from "../../proxy/proxy-pool.js";
-import { releaseAccount } from "./account-acquisition.js";
+import { releaseAccount, releaseAccountSlot } from "./account-acquisition.js";
 import { prepareProxyFallbackAccountRetry } from "./proxy-fallback-account-retry.js";
 import type { ErrorAction } from "./proxy-error-handler.js";
 import { annotateImageGenOutcome } from "./proxy-handler-utils.js";
@@ -37,6 +37,8 @@ export interface ApplyProxyErrorRetryTransitionOptions {
   tag: string;
   decision: ErrorAction;
   released: Set<string>;
+  /** Diagnostic label recorded on the fallback account's slot. */
+  slotOwnerLabel?: string;
   restoreImplicitResumeRequest: () => void;
   modelRetried: boolean;
   expectsImageGen?: boolean;
@@ -56,6 +58,7 @@ export function applyProxyErrorRetryTransition(
     tag,
     decision,
     released,
+    slotOwnerLabel,
     restoreImplicitResumeRequest,
     modelRetried,
     expectsImageGen,
@@ -73,8 +76,18 @@ export function applyProxyErrorRetryTransition(
     };
   }
 
+  // Every retry moves to another account (the fallback acquire excludes the
+  // tried ones), so this request's slot on the failed account is freed here.
+  // Decisions without releaseBeforeRetry (429/402/403/401) have already
+  // accounted for the attempt — a 429 counts itself, the others change the
+  // account's status — so they free the slot without recording a request.
+  // Their status change clears the account's slots only when the state
+  // actually changes; without this, concurrent failures on one account held
+  // their slots until the stale-slot TTL.
   if (decision.releaseBeforeRetry) {
     releaseAccount(accountPool, entryId, annotateImageGenOutcome(undefined, expectsImageGen), released);
+  } else {
+    releaseAccountSlot(accountPool, entryId, released);
   }
   restoreImplicitResumeRequest();
   const nextModelRetried = decision.markModelRetried ? true : modelRetried;
@@ -88,6 +101,7 @@ export function applyProxyErrorRetryTransition(
     decision,
     cookieJar,
     proxyPool,
+    owner: { released, ...(slotOwnerLabel ? { label: slotOwnerLabel } : {}) },
   });
 
   if (fallbackRetry.action === "respond") {

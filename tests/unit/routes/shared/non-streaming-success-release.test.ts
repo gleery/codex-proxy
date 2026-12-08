@@ -31,7 +31,7 @@ describe("releaseNonStreamingSuccessAccount", () => {
       released,
     });
 
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", usage);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", usage, expect.any(Set));
     expect(released.has("entry-1")).toBe(true);
   });
 
@@ -59,7 +59,7 @@ describe("releaseNonStreamingSuccessAccount", () => {
       image_output_tokens: 3,
       image_request_attempted: true,
       image_request_succeeded: true,
-    });
+    }, expect.any(Set));
     expect(usage.image_request_attempted).toBeUndefined();
     expect(usage.image_request_succeeded).toBeUndefined();
   });
@@ -84,7 +84,7 @@ describe("releaseNonStreamingSuccessAccount", () => {
       ...usage,
       model: "gpt-6.1-sol",
       estimated_cost_usd: 18.875,
-    });
+    }, expect.any(Set));
   });
 
   it("keeps release idempotent through the shared release guard", () => {

@@ -16,6 +16,7 @@ export function createMockAccountPool(overrides: Record<string, unknown> = {}) {
   return {
     acquire: vi.fn(() => ({ entryId: "e1", token: "tok", accountId: "acc1" })),
     release: vi.fn(),
+    releaseWithoutCounting: vi.fn(),
     markRateLimited: vi.fn(),
     applyRateLimit429: vi.fn(),
     suspendCreditFallback: vi.fn().mockReturnValue(false),

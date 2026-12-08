@@ -60,6 +60,7 @@ function mockPool(options: {
 } = {}): AccountPool {
   return {
     release: vi.fn(),
+    releaseWithoutCounting: vi.fn(),
     hasAvailableAccounts: vi.fn(() => options.available ?? true),
     getPoolSummary: vi.fn(() => options.summary ?? summary()),
     acquire: vi.fn(() => options.acquiredAccount ?? acquired()),
@@ -91,7 +92,7 @@ describe("applyProxyErrorRetryTransition", () => {
       modelRetried: false,
     });
     expect(accountPool.release).toHaveBeenCalledOnce();
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(restoreImplicitResumeRequest).not.toHaveBeenCalled();
     expect(accountPool.acquire).not.toHaveBeenCalled();
   });
@@ -124,18 +125,20 @@ describe("applyProxyErrorRetryTransition", () => {
     expect(retry.prevSlotMs).toBe(123);
     expect(retry.modelRetried).toBe(true);
     expect(accountPool.release).toHaveBeenCalledOnce();
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(restoreImplicitResumeRequest).toHaveBeenCalledOnce();
     expect(accountPool.acquire).toHaveBeenCalledWith({
       model: "gpt-5.4",
       excludeIds: ["entry-1"],
       preferredEntryId: undefined,
+      owner: expect.any(Set),
     });
   });
 
-  it("does not release rate-limit fallback accounts before acquiring the next account", () => {
+  it("frees the rate-limited account's slot without counting a request before acquiring the next account", () => {
     const accountPool = mockPool({ acquiredAccount: acquired({ entryId: "entry-2" }) });
     const restoreImplicitResumeRequest = vi.fn();
+    const released = new Set<string>();
 
     const result = applyProxyErrorRetryTransition({
       accountPool,
@@ -144,18 +147,24 @@ describe("applyProxyErrorRetryTransition", () => {
       triedEntryIds: ["entry-1"],
       tag: "Test",
       decision: retryDecision({ status: 429, message: "rate limited", useFormat429: true }),
-      released: new Set<string>(),
+      released,
+      slotOwnerLabel: "rid=abcd1234 Test",
       restoreImplicitResumeRequest,
       modelRetried: false,
     });
 
     expect(result.action).toBe("retry");
+    // The 429 already counted the request; only the slot is freed.
     expect(accountPool.release).not.toHaveBeenCalled();
+    expect(accountPool.releaseWithoutCounting).toHaveBeenCalledOnce();
+    expect(accountPool.releaseWithoutCounting).toHaveBeenCalledWith("entry-1", released);
     expect(restoreImplicitResumeRequest).toHaveBeenCalledOnce();
     expect(accountPool.acquire).toHaveBeenCalledWith({
       model: "gpt-5.4",
       excludeIds: ["entry-1"],
       preferredEntryId: undefined,
+      owner: released,
+      ownerLabel: "rid=abcd1234 Test",
     });
   });
 
@@ -187,6 +196,8 @@ describe("applyProxyErrorRetryTransition", () => {
       modelRetried: false,
     });
     expect(accountPool.release).not.toHaveBeenCalled();
+    // No account left to retry on: the failed account's slot is still freed.
+    expect(accountPool.releaseWithoutCounting).toHaveBeenCalledWith("entry-1", expect.any(Set));
     expect(restoreImplicitResumeRequest).toHaveBeenCalledOnce();
     expect(accountPool.acquire).not.toHaveBeenCalled();
   });
@@ -212,11 +223,12 @@ describe("applyProxyErrorRetryTransition", () => {
     });
 
     expect(result.action).toBe("retry");
-    expect(accountPool.release).toHaveBeenCalledWith("entry-2", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-2", undefined, expect.any(Set));
     expect(accountPool.acquire).toHaveBeenCalledWith({
       model: "gpt-5.4",
       excludeIds: ["entry-1", "entry-2"],
       preferredEntryId: undefined,
+      owner: expect.any(Set),
     });
   });
 
@@ -250,7 +262,7 @@ describe("applyProxyErrorRetryTransition", () => {
       attemptFallback: true,
       modelRetried: false,
     });
-    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry-1", undefined, expect.any(Set));
     expect(accountPool.acquire).not.toHaveBeenCalled();
   });
 });

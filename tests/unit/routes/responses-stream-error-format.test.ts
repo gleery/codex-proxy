@@ -152,6 +152,6 @@ describe("/v1/responses stream error formatting", () => {
         message: "error sending request for url",
       },
     });
-    expect(accountPool.release).toHaveBeenCalledWith("entry_1", undefined);
+    expect(accountPool.release).toHaveBeenCalledWith("entry_1", undefined, expect.any(Set));
   });
 });
