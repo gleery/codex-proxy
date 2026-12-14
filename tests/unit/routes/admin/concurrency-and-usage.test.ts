@@ -7,6 +7,7 @@ import { setConfigForTesting, resetConfigForTesting } from "@src/config.js";
 import { AccountPool } from "@src/auth/account-pool.js";
 import { ClientKeyPool } from "@src/auth/client-key-pool.js";
 import { createConcurrencyRoutes } from "@src/routes/admin/concurrency.js";
+import { _resetCapacityStateForTesting, recordCapacityError } from "@src/auth/capacity-cooldown.js";
 import { createClientKeyAdminRoutes } from "@src/routes/admin/client-keys.js";
 import type { ClientKeyEntry, ClientKeyPeriodUsage } from "@src/auth/client-key-types.js";
 import type { ClientKeyPersistence } from "@src/auth/client-key-persistence.js";
@@ -57,6 +58,38 @@ describe("GET /admin/concurrency", () => {
     expect(byId.get(a)).toMatchObject({ max: 2 });
     expect(byId.get(b)).toMatchObject({ max: 5 });
     expect(body.client_keys).toEqual([{ id: k.id, name: "Alice", active: 1, max: null }]);
+  });
+
+  it("reports per-account capacity-lock state and request rate", async () => {
+    _resetCapacityStateForTesting();
+    const accounts = new AccountPool({
+      persistence: createMemoryPersistence(),
+      rotationStrategy: "least_used",
+      initialToken: null,
+      rateLimitBackoffSeconds: 60,
+    });
+    const a = accounts.addAccount(createValidJwt({ accountId: "a1", email: "a@test.com" }));
+    const b = accounts.addAccount(createValidJwt({ accountId: "a2", email: "b@test.com" }));
+    for (let i = 0; i < 3; i++) recordCapacityError(a, "turn_rate_limit_exceeded");
+    const got = accounts.acquire();
+    expect(got!.entryId).toBe(b); // a is cooling
+
+    const app = new Hono().route("/", createConcurrencyRoutes(accounts));
+    const body = await (await app.request("/admin/concurrency")).json();
+
+    expect(body.global.capacity_locked).toBe(1);
+    const byId = new Map(body.accounts.map((x: { id: string }) => [x.id, x]));
+    expect(byId.get(a)).toMatchObject({
+      capacity: {
+        state: "cooling",
+        consecutive_errors: 3,
+        errors_10m: 3,
+        lock_level: 1,
+        last_error_code: "turn_rate_limit_exceeded",
+      },
+    });
+    expect(byId.get(b)).toMatchObject({ capacity: { state: "ok", requests_10m: 1 } });
+    _resetCapacityStateForTesting();
   });
 });
 

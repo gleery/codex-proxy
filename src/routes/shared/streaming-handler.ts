@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { stream } from "hono/streaming";
 import type { AccountPool } from "../../auth/account-pool.js";
 import { clearCfChallengeCooldown } from "../../auth/cf-challenge-cooldown.js";
+import { recordCapacitySuccess } from "../../auth/capacity-cooldown.js";
 import type { ChainAdvanceTicket, SessionAffinityMap } from "../../auth/session-affinity.js";
 import type { CodexApi } from "../../proxy/codex-api.js";
 import { recordStreamCloseEvent } from "../../logs/stream-close-event.js";
@@ -241,7 +242,15 @@ export function handleStreaming(options: HandleStreamingOptions): Response {
             ` next retry will replay full input on a fresh connection`,
         );
       }
-      if (streamCompletedWithoutError) clearCfChallengeCooldown(capturedEntryId);
+      if (streamCompletedWithoutError) {
+        clearCfChallengeCooldown(capturedEntryId);
+        // A terminal failure frame (e.g. a capacity error after output
+        // started) or an early close still "completes" the stream without an
+        // exception; neither is a successful response.
+        if (!metadataCollector.terminalFailure && !metadataCollector.prematureClose) {
+          recordCapacitySuccess(capturedEntryId);
+        }
+      }
       if (usageInfo) {
         recordClientKeyUsage(c, req.model, usageInfo);
         logProxyUsage({

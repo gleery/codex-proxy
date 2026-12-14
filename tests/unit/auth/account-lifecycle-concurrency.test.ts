@@ -10,6 +10,7 @@ import { createMockConfig } from "@helpers/config.js";
 import { setConfigForTesting, resetConfigForTesting } from "@src/config.js";
 import { AccountPool } from "@src/auth/account-pool.js";
 import { acquireAccount, releaseAccount, releaseAccountSlot } from "@src/routes/shared/account-acquisition.js";
+import { _resetCapacityStateForTesting, getCapacitySnapshot, recordCapacityError } from "@src/auth/capacity-cooldown.js";
 
 vi.mock("@src/models/model-store.js", () => ({
   getModelPlanTypes: vi.fn(() => []),
@@ -481,5 +482,64 @@ describe("per-account concurrent request slots", () => {
       expect(pool.getActiveSlotCount(entryIds[0])).toBe(0);
       expect(pool.getEntry(entryIds[0])?.usage.request_count).toBe(before);
     });
+  });
+});
+
+describe("capacity lock avoidance", () => {
+  const MIN = 60_000;
+
+  function lock(entryId: string, atMs = Date.now()): void {
+    for (let i = 0; i < 3; i++) recordCapacityError(entryId, "server_is_overloaded", undefined, atMs);
+  }
+
+  beforeEach(() => {
+    _resetCapacityStateForTesting();
+    setConfigForTesting(createMockConfig({ auth: { max_concurrent_per_account: 5 } }));
+  });
+
+  afterEach(() => {
+    _resetCapacityStateForTesting();
+    resetConfigForTesting();
+  });
+
+  it("skips a cooling account while another account is available", () => {
+    const { pool, entryIds: [a, b] } = createPool(2);
+    lock(a);
+    for (let i = 0; i < 4; i++) {
+      expect(pool.acquire({})!.entryId).toBe(b);
+    }
+  });
+
+  it("overrides session affinity to a cooling account", () => {
+    const { pool, entryIds: [a, b] } = createPool(2);
+    lock(a);
+    expect(pool.acquire({ preferredEntryId: a })!.entryId).toBe(b);
+  });
+
+  it("still routes when every account is cooling (backend-wide capacity event)", () => {
+    const { pool, entryIds: [a, b] } = createPool(2);
+    lock(a);
+    lock(b);
+    const got = pool.acquire({});
+    expect(got).not.toBeNull();
+    expect([a, b]).toContain(got!.entryId);
+  });
+
+  it("lets a probing account take one request at a time", () => {
+    const { pool, entryIds: [a, b] } = createPool(2);
+    lock(a, Date.now() - 6 * MIN); // 5-minute cooldown already over
+    expect(getCapacitySnapshot(a).state).toBe("probing");
+
+    const probe = pool.acquire({ preferredEntryId: a });
+    expect(probe!.entryId).toBe(a);
+    // The probe is in flight: further requests go elsewhere.
+    expect(pool.acquire({ preferredEntryId: a })!.entryId).toBe(b);
+  });
+
+  it("counts routed requests for the dashboard rate", () => {
+    const { pool, entryIds: [a] } = createPool(1);
+    pool.acquire({});
+    pool.acquire({});
+    expect(getCapacitySnapshot(a).requests_10m).toBe(2);
   });
 });

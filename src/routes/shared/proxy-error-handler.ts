@@ -13,7 +13,7 @@ import {
   isCfChallengeError,
   isCfPathBlockError,
   isQuotaExhaustedError,
-  isServerOverloadedError,
+  getCapacityErrorCode,
   isEarlyServerError,
   isTokenInvalidError,
   isModelNotSupportedError,
@@ -28,6 +28,7 @@ import type { StatusCode } from "hono/utils/http-status";
 import type { CookieJar } from "../../proxy/cookie-jar.js";
 import { recordCfPathBlock } from "../../auth/cf-path-block-tracker.js";
 import { recordCfChallengeCooldown } from "../../auth/cf-challenge-cooldown.js";
+import { recordCapacityError } from "../../auth/capacity-cooldown.js";
 import { appendErrorLog } from "../../logs/error-log.js";
 
 /** Consecutive CF path-blocks before the account is auto-disabled. */
@@ -178,6 +179,27 @@ export function handleCodexApiError(
     return { action: "respond", status: 500, message: err.message };
   }
 
+  // Capacity lock — `server_is_overloaded` (HTTP 503) or
+  // `turn_rate_limit_exceeded` (HTTP 429, or a pre-output WS frame mapped to
+  // 503). Checked before the 429 branch: this is not a quota limit, so it must
+  // not mark the account's quota as exhausted. Retry on another account and
+  // count the error; repeated errors put the account into a capacity cooldown
+  // (src/auth/capacity-cooldown.ts) instead of mutating its health state.
+  const capacityCode = getCapacityErrorCode(err);
+  if (capacityCode) {
+    const outcome = recordCapacityError(entryId, capacityCode, `${tag} model=${model}`);
+    console.warn(
+      `[${tag}] Account ${entryId} (${email}) | ${err.status} ${capacityCode} ` +
+        `(capacity error ${outcome.consecutive} in a row), trying different account...`,
+    );
+    return {
+      action: "retry",
+      releaseBeforeRetry: true,
+      status: 503,
+      message: err.message,
+    };
+  }
+
   // 2. Rate-limited — write into cachedQuota.rate_limit (single source of
   // truth). applyRateLimit429 internally never shrinks an existing reset_at,
   // so a fresh secondary-window lock survives a stale primary 429.
@@ -212,20 +234,6 @@ export function handleCodexApiError(
       `[${tag}] Account ${entryId} (${email}) | 402 quota exhausted, trying different account...`,
     );
     return { action: "retry", status: 402, message: err.message };
-  }
-
-  // 503 server capacity — transient upstream condition. Retry on another
-  // account when available, but do not mutate account health or quota state.
-  if (isServerOverloadedError(err)) {
-    console.warn(
-      `[${tag}] Account ${entryId} (${email}) | 503 server overloaded, trying different account...`,
-    );
-    return {
-      action: "retry",
-      releaseBeforeRetry: true,
-      status: 503,
-      message: err.message,
-    };
   }
 
   // 4. Cloudflare challenge (403 HTML/challenge response) — cooldown, not ban.

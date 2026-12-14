@@ -10,6 +10,7 @@ import {
   formatWindowDuration,
 } from "../../../shared/utils/format";
 import type { Account, AccountQuotaWindow, ProxyEntry } from "../../../shared/types";
+import type { LiveAccountCapacity } from "../../../shared/hooks/use-live-concurrency";
 import { derivedStatus } from "../lib/accountStatus";
 import { AccountCardAvatar, AccountCardDeleteButton, AccountCardHeader, AccountCardProgressBar, AccountCardRefreshButton, AccountCardStatRow, AccountCardStats, AccountCardStatusBadge, AccountCardStatusToggle, AccountCardSurface } from "./AccountCardPrimitives";
 
@@ -94,12 +95,13 @@ interface AccountCardProps {
   onUpdateMaxConcurrent?: (id: string, maxConcurrent: number | null) => Promise<string | null>;
   onUpdateCreditFallback?: (id: string, enabled: boolean) => Promise<string | null>;
   /** Live in-flight snapshot for this account (fresher than `account`). */
-  liveActive?: { active: number; max: number };
+  liveActive?: { active: number; max: number; capacity?: LiveAccountCapacity };
   onConsumeResetCredit?: (id: string) => Promise<string | null>;
 }
 
 export function AccountCard({ account, index, onDelete, proxies, onProxyChange, selected, onToggleSelect, onRefreshQuota, onToggleStatus, onUpdateLabel, onUpdateCodexFingerprintMode, onUpdateMaxConcurrent, onUpdateCreditFallback, liveActive, onConsumeResetCredit }: AccountCardProps) {
   const t = useT();
+  const capacityText = formatCapacityStatus(liveActive?.capacity, t);
   const { lang } = useI18n();
   const email = account.email || "Unknown";
   const initial = email.charAt(0).toUpperCase();
@@ -500,6 +502,7 @@ export function AccountCard({ account, index, onDelete, proxies, onProxyChange, 
                 t("accountMaxConcurrentActive", {
                   active: `${liveActive?.active ?? account.activeRequests ?? 0}/${liveActive?.max ?? account.effectiveMaxConcurrent ?? "-"}`,
                 }),
+                liveActive?.capacity ? t("accountRequests10m", { n: liveActive.capacity.requests_10m }) : null,
               ].filter(Boolean).join(" · ")}
             </span>
           </span>
@@ -522,6 +525,17 @@ export function AccountCard({ account, index, onDelete, proxies, onProxyChange, 
             class="w-20 shrink-0 text-xs px-2 py-1 rounded-md border border-gray-200 dark:border-border-dark bg-white dark:bg-bg-dark text-slate-700 dark:text-text-main focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-40"
           />
         </label>
+      )}
+
+      {/* Capacity lock: shown only when the account has capacity errors */}
+      {capacityText && (
+        <div
+          class={`text-[0.72rem] mt-2 pt-2 border-t border-slate-100 dark:border-border-dark ${
+            liveActive?.capacity?.state === "ok" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"
+          }`}
+        >
+          {capacityText}
+        </div>
       )}
 
       {/* Credit fallback: keep serving from credits once the weekly cap runs out */}
@@ -806,4 +820,21 @@ export function AccountCard({ account, index, onDelete, proxies, onProxyChange, 
       )}
     </AccountCardSurface>
   );
+}
+
+/** One-line capacity-lock status for the account card, or null when there is nothing to show. */
+export function formatCapacityStatus(
+  capacity: LiveAccountCapacity | undefined,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!capacity) return null;
+  if (capacity.state === "cooling") {
+    const untilMs = capacity.cooldown_until ? Date.parse(capacity.cooldown_until) : nowMs;
+    const min = Math.max(1, Math.ceil((untilMs - nowMs) / 60_000));
+    return t("accountCapacityCooling", { min, n: capacity.consecutive_errors });
+  }
+  if (capacity.state === "probing") return t("accountCapacityProbing");
+  if (capacity.errors_60m > 0) return t("accountCapacityErrors", { n: capacity.errors_60m });
+  return null;
 }

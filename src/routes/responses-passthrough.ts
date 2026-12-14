@@ -12,6 +12,7 @@ import { EmptyResponseError } from "../translation/codex-event-extractor.js";
 import { reconvertTupleValues } from "../translation/tuple-schema.js";
 import { extractCodexError } from "../types/codex-events.js";
 import { recordStreamCloseEvent } from "../logs/stream-close-event.js";
+import { CAPACITY_ERROR_CODES, recordCapacityError } from "../auth/capacity-cooldown.js";
 import type {
   FormatAdapter,
   ResponseMetadata,
@@ -281,6 +282,17 @@ export async function* streamPassthrough(
           detail: `${raw.event}: ${err.code}: ${err.message}`,
         });
         onResponseMetadata?.({ terminalFailure: true });
+        // A capacity frame after the stream started cannot be retried, but it
+        // still counts toward the account's capacity lock so the next requests
+        // avoid this account (src/auth/capacity-cooldown.ts).
+        const capacityCode = typeof err.code === "string" ? err.code.toLowerCase() : "";
+        if (CAPACITY_ERROR_CODES.has(capacityCode) && streamContext?.accountEntryId) {
+          recordCapacityError(
+            streamContext.accountEntryId,
+            capacityCode,
+            streamContext.requestId ? `rid=${streamContext.requestId.slice(0, 8)} model=${streamContext.model ?? model}` : undefined,
+          );
+        }
         // A safety-policy rejection arrives as a terminal frame, so the HTTP
         // response is already committed — this cannot be turned into a 4xx.
         // Report it so the caller can quarantine the conversation and refuse
