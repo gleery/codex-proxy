@@ -5,6 +5,7 @@
 
 import type { AccountPool } from "../auth/account-pool.js";
 import { resetCfPathBlock } from "../auth/cf-path-block-tracker.js";
+import { resetCapacityState } from "../auth/capacity-cooldown.js";
 
 export interface DeleteResult {
   deleted: number;
@@ -58,9 +59,13 @@ export class AccountMutationService {
       const entry = this.pool.getEntry(id);
       if (entry) {
         this.pool.markStatus(id, status);
-        // Re-enabling clears any in-memory CF block streak so the account
-        // gets a fresh allowance against the auto-disable threshold.
-        if (status === "active") resetCfPathBlock(id);
+        // Re-enabling clears any in-memory CF block streak and capacity
+        // errors so the account gets a fresh allowance against the
+        // auto-disable thresholds.
+        if (status === "active") {
+          resetCfPathBlock(id);
+          resetCapacityState(id);
+        }
         updated++;
       } else {
         notFound.push(id);

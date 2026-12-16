@@ -17,6 +17,7 @@ import {
 import type { CodexTokenMetadata } from "./token-metadata.js";
 import type { AccountPersistence } from "./account-persistence.js";
 import type {
+  AccountDisabledReason,
   AccountEntry,
   AccountInfo,
   CodexFingerprintMode,
@@ -287,7 +288,24 @@ export class AccountRegistry {
     const entry = this.accounts.get(entryId);
     if (!entry) return false;
     entry.status = status;
+    // Any explicit status change supersedes an earlier automatic disable.
+    entry.disabledReason = null;
+    entry.disabledAt = null;
     this.schedulePersist();
+    return true;
+  }
+
+  /**
+   * Disable an active account on the proxy's own initiative and record why.
+   * Returns false (no change) when the account is missing or not active.
+   */
+  autoDisable(entryId: string, reason: AccountDisabledReason, at: Date): boolean {
+    const entry = this.accounts.get(entryId);
+    if (!entry || entry.status !== "active") return false;
+    entry.status = "disabled";
+    entry.disabledReason = reason;
+    entry.disabledAt = at.toISOString();
+    this.persistNow();
     return true;
   }
 
@@ -782,6 +800,9 @@ export class AccountRegistry {
       creditFallbackSuspendedUntil: activeSuspension(entry),
       planType: entry.planType,
       status: entry.status,
+      ...(entry.status === "disabled" && entry.disabledReason === "capacity"
+        ? { disabledReason: entry.disabledReason, disabledAt: entry.disabledAt ?? null }
+        : {}),
       usage: { ...entry.usage },
       addedAt: entry.addedAt,
       expiresAt:

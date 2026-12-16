@@ -3,7 +3,7 @@
  * All deps injected via constructor.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import { createMemoryPersistence } from "@helpers/account-pool-factory.js";
 import { createValidJwt } from "@helpers/jwt.js";
 import { AccountPool } from "@src/auth/account-pool.js";
@@ -11,6 +11,12 @@ import {
   AccountMutationService,
   type MutationDeps,
 } from "@src/services/account-mutation.js";
+import {
+  _resetCapacityStateForTesting,
+  configureCapacityAutoDisable,
+  recordCapacityError,
+  recordCapacitySuccess,
+} from "@src/auth/capacity-cooldown.js";
 
 function makePool(): AccountPool {
   return new AccountPool({
@@ -129,5 +135,69 @@ describe("AccountMutationService", () => {
 
       expect(pool.getAccounts()[0].status).toBe("active");
     });
+  });
+});
+
+describe("capacity auto-disable through the account pool", () => {
+  afterEach(() => _resetCapacityStateForTesting());
+
+  function setup() {
+    _resetCapacityStateForTesting();
+    const pool = makePool();
+    const restricted = pool.addAccount(createValidJwt({ accountId: "r1", email: "r@test.com" }));
+    const healthy = pool.addAccount(createValidJwt({ accountId: "h1", email: "h@test.com" }));
+    // Same wiring as src/index.ts.
+    configureCapacityAutoDisable({
+      listActiveAccountIds: () => pool.getActiveEntryIds(),
+      disableAccount: (id, nowMs) => pool.disableForCapacity(id, nowMs),
+    });
+    return { pool, restricted, healthy };
+  }
+
+  function restrict(id: string, healthy: string, startMs: number) {
+    for (let i = 0; i < 5; i++) {
+      recordCapacitySuccess(healthy, startMs + i * 1000);
+      recordCapacityError(id, "server_is_overloaded", undefined, startMs + i * 1000);
+    }
+  }
+
+  const info = (pool: AccountPool, id: string) => pool.getAccounts().find((a) => a.id === id)!;
+
+  it("disables the restricted account and records why, leaving the others active", () => {
+    const { pool, restricted, healthy } = setup();
+    const start = Date.UTC(2026, 11, 16, 1, 30, 0);
+    restrict(restricted, healthy, start);
+
+    expect(info(pool, restricted)).toMatchObject({
+      status: "disabled",
+      disabledReason: "capacity",
+      disabledAt: new Date(start + 4000).toISOString(),
+    });
+    expect(info(pool, healthy).status).toBe("active");
+    expect(info(pool, healthy).disabledReason).toBeUndefined();
+    expect(pool.getActiveEntryIds()).toEqual([healthy]);
+  });
+
+  it("re-enabling clears the reason and the old errors", () => {
+    const { pool, restricted, healthy } = setup();
+    const start = Date.now();
+    restrict(restricted, healthy, start);
+
+    new AccountMutationService(pool, makeDeps()).setStatusBatch([restricted], "active");
+    expect(info(pool, restricted).status).toBe("active");
+    expect(info(pool, restricted).disabledReason).toBeUndefined();
+
+    // A single new error must not disable it again.
+    recordCapacitySuccess(healthy, start + 10_000);
+    recordCapacityError(restricted, "server_is_overloaded", undefined, start + 10_000);
+    expect(info(pool, restricted).status).toBe("active");
+  });
+
+  it("does not touch an account the operator already disabled", () => {
+    const { pool, restricted, healthy } = setup();
+    pool.markStatus(restricted, "disabled");
+    expect(pool.disableForCapacity(restricted)).toBe(false);
+    expect(info(pool, restricted).disabledReason).toBeUndefined();
+    expect(info(pool, healthy).status).toBe("active");
   });
 });

@@ -3,6 +3,7 @@ import type { StatusCode } from "hono/utils/http-status";
 import type { ChainAdvanceTicket, SessionAffinityMap } from "../../auth/session-affinity.js";
 import type { AccountPool } from "../../auth/account-pool.js";
 import { clearCfChallengeCooldown } from "../../auth/cf-challenge-cooldown.js";
+import { recordCapacitySuccess } from "../../auth/capacity-cooldown.js";
 import { markFallbackUsed } from "../../auth/fallback-state.js";
 import { annotateUsageCost, upstreamModelOf } from "./proxy-handler-utils.js";
 import type { CodexApi, WsPoolContext } from "../../proxy/codex-api.js";
@@ -460,6 +461,7 @@ export function releaseNonStreamingSuccessAccount(options: ReleaseNonStreamingSu
   } = options;
 
   clearCfChallengeCooldown(entryId);
+  recordCapacitySuccess(entryId);
   releaseAccount(accountPool, entryId, annotateUsageCost(model, annotateImageGenOutcome(usage, expectsImageGen)), released);
 }
 

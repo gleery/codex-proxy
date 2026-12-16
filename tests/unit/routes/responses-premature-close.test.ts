@@ -40,6 +40,7 @@ vi.mock("@src/logs/stream-close-event.js", () => ({
 }));
 
 import { collectPassthrough, streamPassthrough } from "@src/routes/responses.js";
+import { _resetCapacityStateForTesting, getCapacitySnapshot } from "@src/auth/capacity-cooldown.js";
 
 interface CodexSSEEvent {
   event: string;
@@ -366,6 +367,37 @@ describe("streamPassthrough premature close handling", () => {
       responseId: "resp_term_fail",
     });
     expect(recordedCloseEvents[0].detail).toMatch(/context_length_exceeded/);
+  });
+
+  it("counts a capacity terminal frame toward the account's capacity lock", async () => {
+    _resetCapacityStateForTesting();
+    const api = createMockApi([
+      { event: "response.created", data: { response: { id: "resp_cap" } } },
+      { event: "response.output_text.delta", data: { delta: "partial" } },
+      {
+        event: "error",
+        data: { type: "error", error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity" } },
+      },
+    ]);
+
+    for await (const _chunk of streamPassthrough(
+      api as never,
+      new Response("ok"),
+      "test-model",
+      () => {},
+      () => {},
+      undefined,
+      { requestId: "rid-cap", tag: "Responses", model: "gpt-6.2-sol", accountEntryId: "e-cap" },
+    )) {
+      // Drain the generator.
+    }
+
+    expect(getCapacitySnapshot("e-cap")).toMatchObject({
+      consecutive_errors: 1,
+      last_error_code: "turn_rate_limit_exceeded",
+    });
+    expect(getCapacitySnapshot("e-other").errors_60m).toBe(0);
+    _resetCapacityStateForTesting();
   });
 
   it("propagates local callback errors instead of synthesizing response.failed", async () => {

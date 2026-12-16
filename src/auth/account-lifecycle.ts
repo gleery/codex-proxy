@@ -14,6 +14,7 @@ import type { RotationStrategy, RotationState, RotationStrategyName } from "./ro
 import type { AccountRegistry } from "./account-registry.js";
 import type { AccountEntry, AcquiredAccount } from "./types.js";
 import { isCfChallengeCooldownActive } from "./cf-challenge-cooldown.js";
+import { isCapacityAvoided, recordAccountRequest } from "./capacity-cooldown.js";
 import { resolveAccountMaxConcurrent, resolveGlobalMaxConcurrent } from "./account-concurrency.js";
 
 const ACQUIRE_LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -240,6 +241,13 @@ export class AccountLifecycle {
       }
     }
 
+    // Capacity-locked accounts (cooling, or probing with a request already in
+    // flight) are skipped while any other account can take the request. When
+    // every candidate is locked — a backend-wide capacity event — keep them all
+    // rather than leaving nothing to route to.
+    const notCapacityLocked = candidates.filter((a) => !isCapacityAvoided(a.id, this.slotCount(a.id), nowMs));
+    if (notCapacityLocked.length > 0) candidates = notCapacityLocked;
+
     // Credit fallback is a last resort: bill credits only when no account with
     // remaining plan quota can take this request.
     const onPlanQuota = candidates.filter((a) => !isServingFromCredits(a, options?.model));
@@ -272,6 +280,7 @@ export class AccountLifecycle {
     const prevSlots = this.acquireLocks.get(selected.id);
     const prevSlotMs = prevSlots?.[prevSlots.length - 1]?.acquiredAt ?? null;
     this.pushSlot(selected.id, options?.owner, options?.ownerLabel);
+    recordAccountRequest(selected.id, nowMs);
     return {
       entryId: selected.id,
       token: selected.token,

@@ -9,6 +9,9 @@ vi.mock("@src/logs/stream-close-event.js", () => ({
 }));
 
 import { streamResponse } from "@src/routes/shared/response-processor.js";
+import { CodexApiError } from "@src/proxy/codex-types.js";
+import { codexApiErrorFromEvent } from "@src/translation/codex-api-error-from-event.js";
+import { _resetCapacityStateForTesting, getCapacitySnapshot } from "@src/auth/capacity-cooldown.js";
 import type { StreamWriter } from "@src/routes/shared/response-processor.js";
 import type { UpstreamAdapter } from "@src/proxy/upstream-adapter.js";
 import type { CodexResponsesRequest, CodexSSEEvent } from "@src/proxy/codex-api.js";
@@ -232,6 +235,53 @@ describe("streamResponse", () => {
     const errorChunk = s.written.find((c) => c.includes("stream_error"));
     expect(errorChunk).toBeDefined();
     expect(errorChunk).toContain("upstream died");
+  });
+
+  it("reports a mid-stream capacity frame as a failure and counts it toward the account's capacity lock", async () => {
+    _resetCapacityStateForTesting();
+    const s = createMockStream();
+    const adapter = createMockAdapter({
+      streamError: codexApiErrorFromEvent({
+        code: "turn_rate_limit_exceeded",
+        message: "Codex is at capacity, please try again later",
+      }),
+    });
+    const onResponseMetadata = vi.fn();
+
+    await streamResponse({
+      writer: s,
+      api: createMockCodexApi(),
+      response: new Response("ok"),
+      model: "gpt-5.4",
+      adapter,
+      onUsage: vi.fn(),
+      onResponseMetadata,
+      diagnostics: { requestId: "rid-capacity", tag: "Chat", accountEntryId: "acct-1" },
+    });
+
+    expect(onResponseMetadata).toHaveBeenCalledWith({ terminalFailure: true });
+    expect(getCapacitySnapshot("acct-1")).toMatchObject({
+      consecutive_errors: 1,
+      last_error_code: "turn_rate_limit_exceeded",
+    });
+    _resetCapacityStateForTesting();
+  });
+
+  it("does not count other upstream error frames as capacity errors", async () => {
+    _resetCapacityStateForTesting();
+    const onResponseMetadata = vi.fn();
+    await streamResponse({
+      writer: createMockStream(),
+      api: createMockCodexApi(),
+      response: new Response("ok"),
+      model: "gpt-5.4",
+      adapter: createMockAdapter({ streamError: new CodexApiError(500, JSON.stringify({ error: { code: "server_error" } })) }),
+      onUsage: vi.fn(),
+      onResponseMetadata,
+      diagnostics: { requestId: "rid-500", tag: "Chat", accountEntryId: "acct-1" },
+    });
+    expect(onResponseMetadata).toHaveBeenCalledWith({ terminalFailure: true });
+    expect(getCapacitySnapshot("acct-1").errors_60m).toBe(0);
   });
 
   it("does not record upstream-error when the request abort caused the stream failure", async () => {

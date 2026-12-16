@@ -146,6 +146,26 @@ export const ConfigSchema = z.object({
       message: "A service-tier rule must contain at least one account restriction",
     })).default({}),
     rate_limit_backoff_seconds: z.number().min(1).default(60),
+    /** Per-account capacity lock handling: after `threshold` consecutive
+     *  capacity errors (server_is_overloaded / turn_rate_limit_exceeded) an
+     *  account is avoided for an escalating cooldown, then probed with one
+     *  request at a time. Avoidance is soft: a cooling account is still used
+     *  when no other account can serve the request. See
+     *  src/auth/capacity-cooldown.ts. */
+    capacity_cooldown: z.object({
+      enabled: z.boolean().default(true),
+      threshold: z.number().int().min(1).default(3),
+      backoff_minutes: z.array(z.number().positive()).min(1).default([5, 15, 30, 60]),
+      /** Disable an account outright once it is restricted: `errors` capacity
+       *  errors within `window_minutes`, while another active account served a
+       *  successful response in the same window (rules out a backend-wide
+       *  event). It stays disabled until re-enabled from the dashboard. */
+      auto_disable: z.object({
+        enabled: z.boolean().default(true),
+        errors: z.number().int().min(1).default(5),
+        window_minutes: z.number().positive().max(60).default(10),
+      }).default({}),
+    }).default({}),
     oauth_client_id: z.string().default("app_EMoamEEZ73f0CkXaXp7hrann"),
     oauth_auth_endpoint: z.string().default("https://auth.openai.com/oauth/authorize"),
     oauth_token_endpoint: z.string().default("https://auth.openai.com/oauth/token"),

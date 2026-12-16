@@ -8,7 +8,7 @@ vi.mock("../../../shared/i18n/context", () => ({
   useI18n: () => ({ lang: "en" }),
 }));
 
-import { AccountCard } from "./AccountCard";
+import { AccountCard, formatCapacityStatus } from "./AccountCard";
 
 function account(mode: "off" | "session" = "off"): Account {
   return {
@@ -307,5 +307,87 @@ describe("AccountCard credit fallback control", () => {
     );
     expect(screen.getByTestId("credit-fallback-hint").textContent).toBe("creditFallbackSuspended");
     expect(screen.getByText("rateLimited")).toBeTruthy();
+  });
+});
+
+describe("AccountCard capacity lock status", () => {
+  afterEach(() => cleanup());
+
+  const t = (key: string, vars?: Record<string, string | number>) =>
+    vars ? `${key}:${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(",")}` : key;
+  const base = {
+    state: "ok" as const,
+    consecutive_errors: 0,
+    errors_10m: 0,
+    errors_60m: 0,
+    requests_10m: 12,
+    lock_level: 0,
+    cooldown_until: null,
+    locked_since: null,
+    last_error_code: null,
+    last_error_at: null,
+  };
+
+  it("formats cooling, probing and recent-error states", () => {
+    const now = Date.parse("2026-12-14T08:00:00Z");
+    expect(formatCapacityStatus(undefined, t, now)).toBeNull();
+    expect(formatCapacityStatus(base, t, now)).toBeNull();
+    expect(formatCapacityStatus({ ...base, errors_60m: 2 }, t, now)).toBe("accountCapacityErrors:n=2");
+    expect(formatCapacityStatus({ ...base, state: "probing", lock_level: 1 }, t, now)).toBe("accountCapacityProbing");
+    expect(formatCapacityStatus({
+      ...base,
+      state: "cooling",
+      consecutive_errors: 3,
+      lock_level: 1,
+      cooldown_until: "2026-12-14T08:04:10Z",
+    }, t, now)).toBe("accountCapacityCooling:min=5,n=3");
+  });
+
+  it("shows the capacity line on the card only when there is something to report", () => {
+    const { rerender } = render(
+      <AccountCard account={account()} index={0} onDelete={vi.fn(async () => null)} liveActive={{ active: 1, max: 6, capacity: base }} />,
+    );
+    expect(screen.queryByText("accountCapacityCooling")).toBeNull();
+
+    rerender(
+      <AccountCard
+        account={account()}
+        index={0}
+        onDelete={vi.fn(async () => null)}
+        liveActive={{ active: 1, max: 6, capacity: { ...base, state: "probing", lock_level: 1 } }}
+      />,
+    );
+    expect(screen.getByText("accountCapacityProbing")).toBeTruthy();
+  });
+});
+
+describe("AccountCard capacity auto-disable notice", () => {
+  afterEach(() => cleanup());
+
+  it("explains an automatic capacity disable", () => {
+    render(
+      <AccountCard
+        account={{ ...account(), status: "disabled", disabledReason: "capacity", disabledAt: "2026-12-16T01:36:30Z" }}
+        index={0}
+        onDelete={vi.fn(async () => null)}
+      />,
+    );
+    expect(screen.getByText("accountCapacityAutoDisabled")).toBeTruthy();
+  });
+
+  it("stays quiet for a manual disable and for active accounts", () => {
+    const { rerender } = render(
+      <AccountCard account={{ ...account(), status: "disabled" }} index={0} onDelete={vi.fn(async () => null)} />,
+    );
+    expect(screen.queryByText("accountCapacityAutoDisabled")).toBeNull();
+
+    rerender(
+      <AccountCard
+        account={{ ...account(), status: "active", disabledReason: "capacity", disabledAt: "2026-12-16T01:36:30Z" }}
+        index={0}
+        onDelete={vi.fn(async () => null)}
+      />,
+    );
+    expect(screen.queryByText("accountCapacityAutoDisabled")).toBeNull();
   });
 });

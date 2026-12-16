@@ -1,5 +1,27 @@
 import { useEffect, useState } from "preact/hooks";
 
+/** Per-account capacity-lock state from `/admin/concurrency` (see src/auth/capacity-cooldown.ts). */
+export interface LiveAccountCapacity {
+  state: "ok" | "cooling" | "probing";
+  consecutive_errors: number;
+  errors_10m: number;
+  errors_60m: number;
+  requests_10m: number;
+  lock_level: number;
+  cooldown_until: string | null;
+  locked_since: string | null;
+  last_error_code: string | null;
+  last_error_at: string | null;
+}
+
+export interface LiveAccountConcurrency {
+  id: string;
+  status: string;
+  active: number;
+  max: number;
+  capacity?: LiveAccountCapacity;
+}
+
 export interface LiveConcurrency {
   timestamp: string;
   global: {
@@ -8,8 +30,9 @@ export interface LiveConcurrency {
     available: number;
     max_concurrent_per_account: number;
     client_key_active: number;
+    capacity_locked?: number;
   };
-  accounts: Array<{ id: string; status: string; active: number; max: number }>;
+  accounts: LiveAccountConcurrency[];
   client_keys: Array<{ id: string; name: string; active: number; max: number | null }>;
 }
 

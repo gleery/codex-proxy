@@ -10,6 +10,14 @@
 
 ### Added
 
+- 账号容量锁定的监控与自动避开：高并发下 Codex 会把单个账号锁住几十分钟，这个账号上的请求全部返回 `server_is_overloaded`（Selected model is at capacity）或 `turn_rate_limit_exceeded`（Codex is at capacity），其他账号不受影响。此前每次出错只换号重试一次，被锁账号仍留在轮换里，后续请求还会继续分到它；`turn_rate_limit_exceeded` 更是直接返回给客户端。现在：
+  - 两种错误在输出开始前都会换号重试，并按账号计数，不改动账号的额度和健康状态。
+  - 同一账号连续 3 次（期间没有成功响应）就暂停分配给它，依次暂停 5 / 15 / 30 / 60 分钟。暂停结束后先试探，每次只放 1 个请求；成功即恢复正常轮换，失败立即进入下一档暂停。进入暂停时在终端和「错误」页各记一条 `CapacityLockCooldown`，恢复时打印一行日志。
+  - 避开是软性的：只有其他账号能接这个请求时才跳过被锁账号；所有账号都被锁时（上游整体容量问题）照常分配，不会出现无号可用。
+  - 被上游限制的账号自动停用：有的账号不是全部失败，而是大部分请求被拒、少量仍能成功，每次成功都会清零连续计数，上面的暂停几乎不起作用（实测一个账号一天被拒 335 次）。现在同一账号 10 分钟内被拒满 5 次，且同一时段至少有一个其他账号正常成功（用来排除上游整体过载）时，直接停用该账号，不再给它发任何请求；已在跑的请求照常跑完。停用会持久保存，重启后仍然有效；面板上显示「自动停用」的原因和时间，需要在面板上手动重新启用，启用时会清空它的容量计数。可在 `auth.capacity_cooldown.auto_disable` 下调整：`enabled`（默认开启）、`errors`（默认 5）、`window_minutes`（默认 10，最大 60）。
+  - `GET /admin/concurrency` 为每个账号新增 `capacity` 字段（状态、连续错误数、近 10 / 60 分钟错误数、近 10 分钟请求数、暂停截止时间等），全局新增 `capacity_locked`。面板账号卡片显示近 10 分钟请求数，有 capacity 错误或处于锁定时额外显示一行状态。
+  - 可在 `auth.capacity_cooldown` 下调整：`enabled`（默认开启）、`threshold`（默认 3）、`backoff_minutes`（默认 `[5, 15, 30, 60]`）。状态只保存在内存里，重启后清零。
+  - 涉及文件：`src/auth/capacity-cooldown.ts`、`src/auth/account-lifecycle.ts`、`src/proxy/error-classification.ts`、`src/proxy/ws-transport.ts`、`src/proxy/ws-pool.ts`、`src/routes/shared/proxy-error-handler.ts`、`src/routes/responses-passthrough.ts`、`src/routes/admin/concurrency.ts`、`src/auth/account-pool.ts`、`src/auth/account-registry.ts`、`src/services/account-mutation.ts`、`src/index.ts`、`web/src/components/AccountCard.tsx`。
 - 全局禁用模型：新增 `model.disabled_models` 配置（默认为空）。列出的模型对所有调用方（包括主 API Key）在所有推理入口一律返回 403 `model_not_allowed`，并从 `/v1/models`、模型目录和 Gemini 模型列表中隐藏。带推理强度或服务档位后缀的名字（如 `gpt-6-astra-high`）和解析到该模型的别名（如内置的 `gpt-6`）同样会被拒绝；如果默认模型被禁用，不带模型名的请求也会被拒绝。可以写在 `data/local.yaml` 里，也可以通过 `POST /admin/general-settings` 的 `disabled_models` 字段设置，无需重启即可生效；该接口不允许禁用当前的默认模型或图像宿主模型
 - 账户级「周额度用尽后使用余额」开关（默认关闭）：开启后，账户周额度用尽但 credit 余额 > 0（或不限量）时继续参与轮换，消耗余额而不是被跳过；仅 5 小时窗口用尽不会触发。仍有额度的账户始终优先，只有它们都不可用（额度用尽或并发已满）时才使用余额。上游拒绝（429）后按其给出的重试时间暂停（无提示时 30 分钟），重新打开开关可立即恢复。面板账户卡片新增开关（开启前二次确认）和「使用余额中」状态；接口为 `PATCH /auth/accounts/:id/credit-fallback`。（`src/auth/quota-skip.ts`、`src/auth/account-lifecycle.ts`、`src/auth/account-pool.ts`、`src/routes/shared/proxy-error-handler.ts`、`web/src/components/AccountCard.tsx`）
 - macOS 常驻部署脚本：`scripts/deploy/macos.sh install` 一条命令把源码检出构建并注册为 launchd LaunchAgent（登录自启、崩溃自动拉起），另有 `update` / `start` / `stop` / `restart` / `status` / `logs` / `uninstall`。可直接复用桌面版（DMG）的 TLS 原生组件（无需 Rust），并**复制**（不移动）桌面版的账号、Key 和设置；`--lan` 开放局域网访问（未设 API 密钥时需确认）；`CODEX_PROXY_NODE` 可指定 Node，并检查该 Node 能否正常发起 HTTPS 请求。`install --switch` 可从正在服务的桌面版接管：先完成构建，等 `pool.used_slots` 连续为 0 才停止桌面版并复制数据（避免拿到已被轮换的 refresh token）；健康检查失败自动回滚并重新打开桌面版，成功后把桌面版数据目录改名为 `data.migrated-<时间>`，防止它被再次打开时用旧 token 刷新。（`scripts/deploy/macos.sh`、`scripts/deploy/README.md`、`README.md`）
