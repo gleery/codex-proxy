@@ -21,6 +21,16 @@
  * capacity event never leaves the pool with nothing to route to.
  *
  * State is in-memory and resets on restart, like the Cloudflare cooldown.
+ *
+ * Restricted accounts are a different failure mode: the backend rejects a
+ * large share of the account's requests but still lets some through, so
+ * successes keep clearing the consecutive count and the cooldown above never
+ * holds. Once an account collects `auto_disable.errors` capacity errors within
+ * `auto_disable.window_minutes` — while another active account served a
+ * successful response in the same window, so this is not a backend-wide
+ * event — it is disabled outright (see {@link configureCapacityAutoDisable}).
+ * No requests reach it until an operator re-enables it, which also clears its
+ * capacity state here.
  */
 
 import { getConfig } from "../config.js";
@@ -34,6 +44,8 @@ export const CAPACITY_ERROR_CODES: ReadonlySet<string> = new Set([
 
 const DEFAULT_THRESHOLD = 3;
 const DEFAULT_BACKOFF_MINUTES = [5, 15, 30, 60] as const;
+const DEFAULT_AUTO_DISABLE_ERRORS = 5;
+const DEFAULT_AUTO_DISABLE_WINDOW_MINUTES = 10;
 /** A lock streak with no capacity error for this long starts over at level 0. */
 const STALE_MS = 60 * 60 * 1000;
 /** Error / request history kept for the dashboard counters. */
@@ -53,10 +65,31 @@ interface CapacityState {
   lastErrorCode: string | null;
   lastSuccessAtMs: number;
   errorTimes: number[];
+  /** Last time a "would auto-disable but no healthy peer" warning was logged. */
+  autoDisableSkipLoggedAtMs: number;
 }
 
 const states = new Map<string, CapacityState>();
 const requestTimes = new Map<string, number[]>();
+/** Last successful response per account (any account, locked or not). */
+const lastSuccessAt = new Map<string, number>();
+
+export interface CapacityAutoDisableHooks {
+  /** Ids of accounts currently in rotation (status "active"). */
+  listActiveAccountIds(): string[];
+  /** Disable the account. Returns false when it was not active (no change). */
+  disableAccount(entryId: string, nowMs: number): boolean;
+}
+
+let autoDisableHooks: CapacityAutoDisableHooks | null = null;
+
+/**
+ * Wire auto-disable to the account pool. Until this is called (isolated unit
+ * tests, tools) restricted accounts only get the cooldown above.
+ */
+export function configureCapacityAutoDisable(hooks: CapacityAutoDisableHooks | null): void {
+  autoDisableHooks = hooks;
+}
 
 function readCapacityConfig() {
   try {
@@ -67,14 +100,30 @@ function readCapacityConfig() {
   }
 }
 
-function settings(): { enabled: boolean; threshold: number; backoffMinutes: readonly number[] } {
+function settings(): {
+  enabled: boolean;
+  threshold: number;
+  backoffMinutes: readonly number[];
+  autoDisable: { enabled: boolean; errors: number; windowMinutes: number };
+} {
   const cfg = readCapacityConfig();
   const backoff = cfg?.backoff_minutes?.length ? cfg.backoff_minutes : DEFAULT_BACKOFF_MINUTES;
   return {
     enabled: cfg?.enabled ?? true,
     threshold: cfg?.threshold ?? DEFAULT_THRESHOLD,
     backoffMinutes: backoff,
+    autoDisable: {
+      enabled: cfg?.auto_disable?.enabled ?? true,
+      errors: cfg?.auto_disable?.errors ?? DEFAULT_AUTO_DISABLE_ERRORS,
+      windowMinutes: Math.min(cfg?.auto_disable?.window_minutes ?? DEFAULT_AUTO_DISABLE_WINDOW_MINUTES, 60),
+    },
   };
+}
+
+function countSince(times: readonly number[], sinceMs: number): number {
+  let n = 0;
+  for (let i = times.length - 1; i >= 0 && times[i] >= sinceMs; i--) n++;
+  return n;
 }
 
 function prune(times: number[], nowMs: number, windowMs: number): void {
@@ -97,6 +146,7 @@ function getOrCreate(entryId: string): CapacityState {
       lastErrorCode: null,
       lastSuccessAtMs: 0,
       errorTimes: [],
+      autoDisableSkipLoggedAtMs: 0,
     };
     states.set(entryId, state);
   }
@@ -109,11 +159,76 @@ export interface CapacityErrorOutcome {
   cooldownMinutes: number | null;
   consecutive: number;
   lockLevel: number;
+  /** True when this error got the account disabled (see auto_disable). */
+  autoDisabled: boolean;
+}
+
+/**
+ * Disable the account when it is restricted (see the module doc). Returns
+ * true when this call disabled it.
+ */
+function maybeAutoDisable(
+  entryId: string,
+  state: CapacityState,
+  code: string,
+  label: string | undefined,
+  nowMs: number,
+): boolean {
+  const hooks = autoDisableHooks;
+  if (!hooks) return false;
+  const { autoDisable } = settings();
+  if (!autoDisable.enabled) return false;
+
+  const windowMs = autoDisable.windowMinutes * 60_000;
+  const sinceMs = nowMs - windowMs;
+  const errors = countSince(state.errorTimes, sinceMs);
+  if (errors < autoDisable.errors) return false;
+
+  // Account-specific only: some other active account must have served a
+  // successful response in the same window without being restricted itself.
+  // Otherwise this is a backend-wide event and disabling would just empty the
+  // pool; the cooldown keeps handling it.
+  const healthyPeer = hooks.listActiveAccountIds().find((id) =>
+    id !== entryId &&
+    (lastSuccessAt.get(id) ?? 0) >= sinceMs &&
+    countSince(states.get(id)?.errorTimes ?? [], sinceMs) < autoDisable.errors,
+  );
+  if (!healthyPeer) {
+    if (nowMs - state.autoDisableSkipLoggedAtMs >= windowMs) {
+      state.autoDisableSkipLoggedAtMs = nowMs;
+      console.warn(
+        `[CapacityLock] Account ${entryId} hit ${errors} capacity errors in ${autoDisable.windowMinutes} min ` +
+          `but no other account succeeded in that window; treating it as backend-wide, not disabling`,
+      );
+    }
+    return false;
+  }
+
+  if (!hooks.disableAccount(entryId, nowMs)) return false;
+
+  const message =
+    `Account ${entryId} disabled: ${errors} capacity errors (${code}) in ${autoDisable.windowMinutes} min ` +
+    `while other accounts kept serving; re-enable it from the dashboard once the restriction lifts`;
+  console.warn(`[CapacityLock] ${message}${label ? ` — last request ${label}` : ""}`);
+  appendErrorLog({
+    source: "server",
+    error: { name: "CapacityAutoDisable", message },
+    context: {
+      entryId,
+      code,
+      errors,
+      windowMinutes: autoDisable.windowMinutes,
+      healthyPeer,
+      ...(label ? { label } : {}),
+    },
+  });
+  return true;
 }
 
 /**
  * Record one capacity error on an account. Logs and writes an Errors-tab entry
- * when the account enters a cooldown. `label` identifies the request in logs.
+ * when the account enters a cooldown or gets disabled. `label` identifies the
+ * request in logs.
  */
 export function recordCapacityError(
   entryId: string,
@@ -133,10 +248,29 @@ export function recordCapacityError(
   state.errorTimes.push(nowMs);
   prune(state.errorTimes, nowMs, HISTORY_MS);
 
+  if (maybeAutoDisable(entryId, state, code, label, nowMs)) {
+    const outcome = {
+      enteredCooldown: false,
+      cooldownMinutes: null,
+      consecutive: state.consecutive,
+      lockLevel: state.lockLevel,
+      autoDisabled: true,
+    };
+    // Start from a clean slate if the account is re-enabled later.
+    states.delete(entryId);
+    return outcome;
+  }
+
   const { enabled, threshold, backoffMinutes } = settings();
   const alreadyCooling = nowMs < state.cooldownUntilMs;
   if (!enabled || alreadyCooling || state.consecutive < threshold) {
-    return { enteredCooldown: false, cooldownMinutes: null, consecutive: state.consecutive, lockLevel: state.lockLevel };
+    return {
+      enteredCooldown: false,
+      cooldownMinutes: null,
+      consecutive: state.consecutive,
+      lockLevel: state.lockLevel,
+      autoDisabled: false,
+    };
   }
 
   const minutes = backoffMinutes[Math.min(state.lockLevel, backoffMinutes.length - 1)];
@@ -163,11 +297,18 @@ export function recordCapacityError(
       ...(label ? { label } : {}),
     },
   });
-  return { enteredCooldown: true, cooldownMinutes: minutes, consecutive: state.consecutive, lockLevel: state.lockLevel };
+  return {
+    enteredCooldown: true,
+    cooldownMinutes: minutes,
+    consecutive: state.consecutive,
+    lockLevel: state.lockLevel,
+    autoDisabled: false,
+  };
 }
 
 /** Record a successful response; clears any lock and the consecutive count. */
 export function recordCapacitySuccess(entryId: string, nowMs: number = Date.now()): void {
+  lastSuccessAt.set(entryId, nowMs);
   const state = states.get(entryId);
   if (!state) return;
   if (state.lockLevel > 0 && state.lockedSinceMs !== null) {
@@ -258,8 +399,18 @@ export function getCapacitySnapshot(entryId: string, nowMs: number = Date.now())
   };
 }
 
+/**
+ * Forget an account's capacity errors and lock (e.g. when an operator
+ * re-enables it), so old errors cannot disable it again right away.
+ */
+export function resetCapacityState(entryId: string): void {
+  states.delete(entryId);
+}
+
 /** Visible for tests. */
 export function _resetCapacityStateForTesting(): void {
   states.clear();
   requestTimes.clear();
+  lastSuccessAt.clear();
+  autoDisableHooks = null;
 }

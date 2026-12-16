@@ -7,11 +7,13 @@ import { createMockConfig } from "@helpers/config.js";
 import { setConfigForTesting, resetConfigForTesting } from "@src/config.js";
 import {
   _resetCapacityStateForTesting,
+  configureCapacityAutoDisable,
   getCapacitySnapshot,
   isCapacityAvoided,
   recordAccountRequest,
   recordCapacityError,
   recordCapacitySuccess,
+  resetCapacityState,
 } from "@src/auth/capacity-cooldown.js";
 
 const MIN = 60_000;
@@ -124,5 +126,125 @@ describe("capacity cooldown", () => {
     expect(outcome.enteredCooldown).toBe(false);
     expect(isCapacityAvoided("a", 0, T0 + MIN)).toBe(false);
     expect(getCapacitySnapshot("a", T0 + MIN).errors_60m).toBe(5);
+  });
+});
+
+describe("capacity auto-disable", () => {
+  let active: Set<string>;
+  let disabled: Array<{ id: string; at: number }>;
+
+  function useAutoDisable(cfg: { enabled?: boolean; errors?: number; window_minutes?: number } = {}) {
+    setConfigForTesting(createMockConfig({
+      auth: {
+        capacity_cooldown: {
+          enabled: true,
+          threshold: 3,
+          backoff_minutes: [5, 15, 30, 60],
+          auto_disable: { enabled: true, errors: 5, window_minutes: 10, ...cfg },
+        },
+      },
+    }));
+  }
+
+  beforeEach(() => {
+    _resetCapacityStateForTesting();
+    useAutoDisable();
+    active = new Set(["a", "b"]);
+    disabled = [];
+    configureCapacityAutoDisable({
+      listActiveAccountIds: () => [...active],
+      disableAccount: (id, at) => {
+        if (!active.has(id)) return false;
+        active.delete(id);
+        disabled.push({ id, at });
+        return true;
+      },
+    });
+  });
+
+  afterEach(() => {
+    resetConfigForTesting();
+  });
+
+  it("disables a restricted account even though some of its requests still succeed", () => {
+    // Today's pattern: rejections interleaved with successes, so the
+    // consecutive streak never reaches the cooldown threshold.
+    const outcomes = [];
+    for (let i = 0; i < 5; i++) {
+      const at = T0 + i * MIN;
+      recordCapacitySuccess("b", at);
+      outcomes.push(recordCapacityError("a", "server_is_overloaded", undefined, at));
+      recordCapacitySuccess("a", at + 1000);
+    }
+    expect(outcomes.slice(0, 4).every((o) => !o.autoDisabled && !o.enteredCooldown)).toBe(true);
+    expect(outcomes[4].autoDisabled).toBe(true);
+    expect(disabled).toEqual([{ id: "a", at: T0 + 4 * MIN }]);
+  });
+
+  it("does not disable when the errors are spread wider than the window", () => {
+    for (let i = 0; i < 6; i++) {
+      const at = T0 + i * 3 * MIN; // 0, 3, ... 15 min: at most 4 inside any 10 min
+      recordCapacitySuccess("b", at);
+      expect(recordCapacityError("a", "server_is_overloaded", undefined, at).autoDisabled).toBe(false);
+      recordCapacitySuccess("a", at + 1000);
+    }
+    expect(disabled).toEqual([]);
+  });
+
+  it("does not disable when no other account succeeded in the window (backend-wide)", () => {
+    recordCapacitySuccess("b", T0 - 11 * MIN); // too old to count
+    fail("a", 6, T0);
+    expect(disabled).toEqual([]);
+    expect(active.has("a")).toBe(true);
+  });
+
+  it("does not disable when the other accounts are failing too", () => {
+    recordCapacitySuccess("b", T0);
+    fail("b", 5, T0 + 1000);
+    fail("a", 5, T0 + 2000);
+    expect(disabled).toEqual([]);
+  });
+
+  it("does not disable the only active account", () => {
+    active = new Set(["a"]);
+    recordCapacitySuccess("a", T0);
+    fail("a", 8, T0 + 1000);
+    expect(disabled).toEqual([]);
+  });
+
+  it("disables only once while in-flight requests keep failing", () => {
+    recordCapacitySuccess("b", T0);
+    expect(fail("a", 5, T0).autoDisabled).toBe(true);
+    const later = fail("a", 5, T0 + MIN);
+    expect(later.autoDisabled).toBe(false);
+    expect(disabled).toHaveLength(1);
+  });
+
+  it("does nothing when auto_disable is off", () => {
+    useAutoDisable({ enabled: false });
+    recordCapacitySuccess("b", T0);
+    expect(fail("a", 8, T0).autoDisabled).toBe(false);
+    expect(disabled).toEqual([]);
+  });
+
+  it("does nothing until the pool hooks are configured", () => {
+    configureCapacityAutoDisable(null);
+    recordCapacitySuccess("b", T0);
+    expect(fail("a", 8, T0).autoDisabled).toBe(false);
+  });
+
+  it("honours a custom error count", () => {
+    useAutoDisable({ errors: 3 });
+    recordCapacitySuccess("b", T0);
+    expect(fail("a", 3, T0).autoDisabled).toBe(true);
+  });
+
+  it("gives a re-enabled account a fresh allowance", () => {
+    recordCapacitySuccess("b", T0);
+    fail("a", 4, T0);
+    resetCapacityState("a");
+    expect(recordCapacityError("a", "server_is_overloaded", undefined, T0 + MIN).autoDisabled).toBe(false);
+    expect(getCapacitySnapshot("a", T0 + MIN).errors_60m).toBe(1);
+    expect(disabled).toEqual([]);
   });
 });

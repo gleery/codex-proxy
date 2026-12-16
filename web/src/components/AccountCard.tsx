@@ -204,6 +204,9 @@ export function AccountCard({ account, index, onDelete, proxies, onProxyChange, 
   const creditFallbackSuspendedAt = account.creditFallback && account.creditFallbackSuspendedUntil
     ? formatResetTime(account.creditFallbackSuspendedUntil, lang)
     : null;
+  const capacityDisabledAt = account.status === "disabled" && account.disabledReason === "capacity"
+    ? (account.disabledAt ? formatResetTime(Date.parse(account.disabledAt) / 1000, lang) : "-")
+    : null;
 
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
 
@@ -525,6 +528,13 @@ export function AccountCard({ account, index, onDelete, proxies, onProxyChange, 
             class="w-20 shrink-0 text-xs px-2 py-1 rounded-md border border-gray-200 dark:border-border-dark bg-white dark:bg-bg-dark text-slate-700 dark:text-text-main focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-40"
           />
         </label>
+      )}
+
+      {/* Auto-disabled because the backend restricted the account */}
+      {capacityDisabledAt !== null && (
+        <div class="text-[0.72rem] mt-2 pt-2 border-t border-slate-100 dark:border-border-dark text-red-600 dark:text-red-400">
+          {t("accountCapacityAutoDisabled", { time: capacityDisabledAt })}
+        </div>
       )}
 
       {/* Capacity lock: shown only when the account has capacity errors */}

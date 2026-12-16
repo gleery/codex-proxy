@@ -183,14 +183,17 @@ export function handleCodexApiError(
   // `turn_rate_limit_exceeded` (HTTP 429, or a pre-output WS frame mapped to
   // 503). Checked before the 429 branch: this is not a quota limit, so it must
   // not mark the account's quota as exhausted. Retry on another account and
-  // count the error; repeated errors put the account into a capacity cooldown
-  // (src/auth/capacity-cooldown.ts) instead of mutating its health state.
+  // count the error; repeated errors put the account into a capacity cooldown,
+  // and an account the backend keeps restricting is disabled
+  // (src/auth/capacity-cooldown.ts).
   const capacityCode = getCapacityErrorCode(err);
   if (capacityCode) {
     const outcome = recordCapacityError(entryId, capacityCode, `${tag} model=${model}`);
     console.warn(
       `[${tag}] Account ${entryId} (${email}) | ${err.status} ${capacityCode} ` +
-        `(capacity error ${outcome.consecutive} in a row), trying different account...`,
+        (outcome.autoDisabled
+          ? `— account disabled as restricted, trying different account...`
+          : `(capacity error ${outcome.consecutive} in a row), trying different account...`),
     );
     return {
       action: "retry",

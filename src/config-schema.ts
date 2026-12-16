@@ -156,6 +156,15 @@ export const ConfigSchema = z.object({
       enabled: z.boolean().default(true),
       threshold: z.number().int().min(1).default(3),
       backoff_minutes: z.array(z.number().positive()).min(1).default([5, 15, 30, 60]),
+      /** Disable an account outright once it is restricted: `errors` capacity
+       *  errors within `window_minutes`, while another active account served a
+       *  successful response in the same window (rules out a backend-wide
+       *  event). It stays disabled until re-enabled from the dashboard. */
+      auto_disable: z.object({
+        enabled: z.boolean().default(true),
+        errors: z.number().int().min(1).default(5),
+        window_minutes: z.number().positive().max(60).default(10),
+      }).default({}),
     }).default({}),
     oauth_client_id: z.string().default("app_EMoamEEZ73f0CkXaXp7hrann"),
     oauth_auth_endpoint: z.string().default("https://auth.openai.com/oauth/authorize"),

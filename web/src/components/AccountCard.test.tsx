@@ -360,3 +360,34 @@ describe("AccountCard capacity lock status", () => {
     expect(screen.getByText("accountCapacityProbing")).toBeTruthy();
   });
 });
+
+describe("AccountCard capacity auto-disable notice", () => {
+  afterEach(() => cleanup());
+
+  it("explains an automatic capacity disable", () => {
+    render(
+      <AccountCard
+        account={{ ...account(), status: "disabled", disabledReason: "capacity", disabledAt: "2026-12-16T01:36:30Z" }}
+        index={0}
+        onDelete={vi.fn(async () => null)}
+      />,
+    );
+    expect(screen.getByText("accountCapacityAutoDisabled")).toBeTruthy();
+  });
+
+  it("stays quiet for a manual disable and for active accounts", () => {
+    const { rerender } = render(
+      <AccountCard account={{ ...account(), status: "disabled" }} index={0} onDelete={vi.fn(async () => null)} />,
+    );
+    expect(screen.queryByText("accountCapacityAutoDisabled")).toBeNull();
+
+    rerender(
+      <AccountCard
+        account={{ ...account(), status: "active", disabledReason: "capacity", disabledAt: "2026-12-16T01:36:30Z" }}
+        index={0}
+        onDelete={vi.fn(async () => null)}
+      />,
+    );
+    expect(screen.queryByText("accountCapacityAutoDisabled")).toBeNull();
+  });
+});
