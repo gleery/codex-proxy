@@ -241,6 +241,23 @@ export class AccountPool {
     this._onExpired = cb;
   }
 
+  /**
+   * Disable an account the backend has restricted (capacity errors), keeping
+   * the reason for the dashboard. Same side effects as a manual disable.
+   * Returns false when the account was not active.
+   */
+  disableForCapacity(entryId: string, nowMs: number = Date.now()): boolean {
+    if (!this.registry.autoDisable(entryId, "capacity", new Date(nowMs))) return false;
+    this.lifecycle.clearLock(entryId);
+    this.evictWsPool(entryId);
+    return true;
+  }
+
+  /** Ids of accounts currently in rotation (status "active"). */
+  getActiveEntryIds(): string[] {
+    return this.registry.getAllEntries().filter((e) => e.status === "active").map((e) => e.id);
+  }
+
   markStatus(entryId: string, status: AccountEntry["status"]): void {
     if (this.registry.markStatus(entryId, status)) {
       this.lifecycle.clearLock(entryId);

@@ -12,6 +12,9 @@ export type AccountStatus =
 
 export type CodexFingerprintMode = "off" | "session";
 
+/** Automatic disable causes. "capacity": the backend restricted the account (capacity errors). */
+export type AccountDisabledReason = "capacity";
+
 export interface AccountUsage {
   request_count: number;
   input_tokens: number;
@@ -94,6 +97,10 @@ export interface AccountEntry {
   planType: string | null;
   proxyApiKey: string;
   status: AccountStatus;
+  /** Why the proxy disabled this account by itself; null/absent for manual disables. */
+  disabledReason?: AccountDisabledReason | null;
+  /** ISO time of the automatic disable recorded in `disabledReason`. */
+  disabledAt?: string | null;
   usage: AccountUsage;
   addedAt: string;
   /** Cached official quota from background refresh. Null until first fetch. */
@@ -123,6 +130,9 @@ export interface AccountInfo {
   creditFallbackSuspendedUntil: number | null;
   planType: string | null;
   status: AccountStatus;
+  /** Set only while the account is disabled because the proxy disabled it. */
+  disabledReason?: AccountDisabledReason;
+  disabledAt?: string | null;
   usage: AccountUsage;
   addedAt: string;
   expiresAt: string | null;

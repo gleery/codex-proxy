@@ -67,6 +67,9 @@ const ROTATABLE_ERROR_CODES: Readonly<Record<string, number>> = {
   previous_response_not_found: 400,
   // 503 — transient upstream capacity error
   server_is_overloaded: 503,
+  // 503 — account-level capacity lock ("Codex is at capacity"); rotate
+  // before any output instead of passing the failure through to the client
+  turn_rate_limit_exceeded: 503,
   // 500 — transient backend failure before any response output
   server_error: 500,
 };

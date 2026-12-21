@@ -8,6 +8,8 @@ import {
   isCfPathBlockError,
   isQuotaExhaustedError,
   isServerOverloadedError,
+  getCapacityErrorCode,
+  extractUpstreamErrorCode,
   isEarlyServerError,
   isTokenInvalidError,
   isModelNotSupportedError,
@@ -278,5 +280,37 @@ describe("isDeterministicSchemaOrParamErrorBody / classifyRawUpstreamError", () 
   it("leaves non-5xx statuses untouched", () => {
     expect(classifyRawUpstreamError(429, REAL_BODY)).toBe(429);
     expect(classifyRawUpstreamError(400, "bad request")).toBe(400);
+  });
+});
+
+describe("getCapacityErrorCode", () => {
+  it("matches server_is_overloaded and turn_rate_limit_exceeded across body shapes", () => {
+    expect(getCapacityErrorCode(new CodexApiError(503, JSON.stringify({
+      error: { code: "server_is_overloaded", message: "The server is overloaded" },
+    })))).toBe("server_is_overloaded");
+    expect(getCapacityErrorCode(new CodexApiError(429, JSON.stringify({
+      error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" },
+    })))).toBe("turn_rate_limit_exceeded");
+    // WS `error` frame with a top-level code
+    expect(getCapacityErrorCode(new CodexApiError(503, JSON.stringify({
+      type: "error", code: "turn_rate_limit_exceeded", message: "Codex is at capacity",
+    })))).toBe("turn_rate_limit_exceeded");
+    // WS `response.failed` frame
+    expect(getCapacityErrorCode(new CodexApiError(503, JSON.stringify({
+      type: "response.failed", response: { error: { code: "Turn_Rate_Limit_Exceeded", message: "x" } },
+    })))).toBe("turn_rate_limit_exceeded");
+  });
+
+  it("ignores other codes, non-JSON bodies and non-API errors", () => {
+    expect(getCapacityErrorCode(new CodexApiError(429, JSON.stringify({
+      error: { code: "rate_limit_exceeded", message: "slow down" },
+    })))).toBeNull();
+    expect(getCapacityErrorCode(new CodexApiError(503, "database unavailable"))).toBeNull();
+    expect(getCapacityErrorCode(new Error("boom"))).toBeNull();
+  });
+
+  it("extractUpstreamErrorCode reads error.type when there is no code", () => {
+    expect(extractUpstreamErrorCode(JSON.stringify({ error: { type: "server_is_overloaded" } }))).toBe("server_is_overloaded");
+    expect(extractUpstreamErrorCode(JSON.stringify({ type: "error" }))).toBeNull();
   });
 });

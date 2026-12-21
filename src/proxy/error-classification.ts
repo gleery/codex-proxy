@@ -140,6 +140,46 @@ export function isServerOverloadedError(err: unknown): boolean {
   }
 }
 
+/** Upstream error codes that mean "this account/model is at capacity". */
+const CAPACITY_CODES: ReadonlySet<string> = new Set(["server_is_overloaded", "turn_rate_limit_exceeded"]);
+
+/**
+ * Pull the error code out of an upstream error body. Covers the HTTP shape
+ * (`{error:{code|type}}`), a WS/SSE `error` frame (`{type:"error", code}` or
+ * `{type:"error", error:{code}}`) and `response.failed`
+ * (`{response:{error:{code}}}`).
+ */
+export function extractUpstreamErrorCode(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    const pick = (obj: unknown): string | null => {
+      if (typeof obj !== "object" || obj === null) return null;
+      const rec = obj as Record<string, unknown>;
+      if (typeof rec.code === "string" && rec.code) return rec.code;
+      if (typeof rec.type === "string" && rec.type && rec.type !== "error" && rec.type !== "response.failed") {
+        return rec.type;
+      }
+      return null;
+    };
+    const response = parsed.response as Record<string, unknown> | undefined;
+    return pick(parsed.error) ?? pick(response?.error) ?? pick(parsed);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Return the capacity error code (`server_is_overloaded` /
+ * `turn_rate_limit_exceeded`) carried by an upstream error, or null. Matched
+ * by code rather than status: the same lock can surface as an HTTP 503, an
+ * HTTP 429, or a pre-output WS frame mapped to 503.
+ */
+export function getCapacityErrorCode(err: unknown): string | null {
+  if (!isCodexLike(err)) return null;
+  const code = extractUpstreamErrorCode(err.body)?.toLowerCase() ?? null;
+  return code && CAPACITY_CODES.has(code) ? code : null;
+}
+
 /** Check if a 500 is the transient upstream server error emitted before output. */
 export function isEarlyServerError(err: unknown): boolean {
   if (!isCodexLike(err) || err.status !== 500) return false;

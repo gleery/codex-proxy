@@ -57,6 +57,10 @@ export interface Account {
   /** Unix seconds until which credit fallback is paused after an upstream rejection. */
   creditFallbackSuspendedUntil?: number | null;
   status: string;
+  /** Present while the proxy itself disabled the account ("capacity": backend restriction). */
+  disabledReason?: "capacity";
+  /** ISO time of that automatic disable. */
+  disabledAt?: string | null;
   planType?: string;
   usage?: {
     request_count?: number;

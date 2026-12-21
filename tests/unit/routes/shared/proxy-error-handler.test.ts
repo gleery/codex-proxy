@@ -6,6 +6,7 @@ import {
   _resetAllCfChallengeCooldowns,
   getCfChallengeCooldown,
 } from "@src/auth/cf-challenge-cooldown.js";
+import { _resetCapacityStateForTesting, getCapacitySnapshot } from "@src/auth/capacity-cooldown.js";
 
 /* ── Minimal mock matching AccountPool subset used by error handler ── */
 interface MockPool {
@@ -47,6 +48,7 @@ describe("handleCodexApiError", () => {
   beforeEach(() => {
     pool = createMockPool();
     _resetAllCfChallengeCooldowns();
+    _resetCapacityStateForTesting();
   });
 
   // ── model-not-supported ──
@@ -195,6 +197,14 @@ describe("handleCodexApiError", () => {
       expect(pool.applyRateLimit429).not.toHaveBeenCalled();
     });
 
+    it("counts the error toward the account's capacity lock", () => {
+      const err = new CodexApiError(503, JSON.stringify({
+        error: { code: "server_is_overloaded", message: "The server is overloaded" },
+      }));
+      for (let i = 0; i < 3; i++) handleCodexApiError(err, pool as never, entryId, model, tag, false);
+      expect(getCapacitySnapshot(entryId)).toMatchObject({ state: "cooling", consecutive_errors: 3 });
+    });
+
     it("does not retry an unrelated generic 503", () => {
       const result = handleCodexApiError(
         new CodexApiError(503, "database unavailable"),
@@ -203,6 +213,41 @@ describe("handleCodexApiError", () => {
 
       expect(result.action).toBe("respond");
       expect(result.status).toBe(503);
+    });
+  });
+
+  describe("turn_rate_limit_exceeded (Codex is at capacity)", () => {
+    it("retries a 429 capacity error on another account without touching quota state", () => {
+      const err = new CodexApiError(429, JSON.stringify({
+        error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" },
+      }));
+
+      const result = handleCodexApiError(err, pool as never, entryId, model, tag, false);
+
+      expect(result).toMatchObject({ action: "retry", status: 503, releaseBeforeRetry: true });
+      expect(pool.applyRateLimit429).not.toHaveBeenCalled();
+      expect(pool.applyAdditionalRateLimit429).not.toHaveBeenCalled();
+      expect(pool.suspendCreditFallback).not.toHaveBeenCalled();
+      expect(pool.markStatus).not.toHaveBeenCalled();
+      expect(getCapacitySnapshot(entryId).consecutive_errors).toBe(1);
+    });
+
+    it("retries a pre-output WS frame mapped to 503", () => {
+      const err = new CodexApiError(503, JSON.stringify({
+        type: "response.failed",
+        response: { error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity" } },
+      }));
+      const result = handleCodexApiError(err, pool as never, entryId, model, tag, false);
+      expect(result).toMatchObject({ action: "retry", status: 503 });
+    });
+
+    it("still treats an ordinary 429 as a rate limit", () => {
+      const err = new CodexApiError(429, JSON.stringify({
+        error: { code: "rate_limit_exceeded", message: "Rate limit reached" },
+      }));
+      handleCodexApiError(err, pool as never, entryId, model, tag, false);
+      expect(pool.applyRateLimit429).toHaveBeenCalled();
+      expect(getCapacitySnapshot(entryId).consecutive_errors).toBe(0);
     });
   });
 

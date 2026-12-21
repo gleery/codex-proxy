@@ -10,6 +10,8 @@ import type { FormatAdapter, ResponseMetadata, UsageHint } from "./proxy-handler
 import type { UsageInfo } from "../../translation/codex-event-extractor.js";
 import { debugDump, debugDumpEnabled } from "../../utils/debug-dump.js";
 import { recordStreamCloseEvent } from "../../logs/stream-close-event.js";
+import { recordCapacityError } from "../../auth/capacity-cooldown.js";
+import { getCapacityErrorCode } from "../../proxy/error-classification.js";
 import { extractPolicyErrorCode, isPolicyRejection } from "../../proxy/policy-rejection.js";
 import {
   applyWrittenChunkTrace,
@@ -228,6 +230,21 @@ export async function streamResponse(options: StreamResponseOptions): Promise<vo
     // this catch turns into an error event for the client and then swallows.
     // Report the verdict so the caller can quarantine the conversation — the
     // client's next turn would otherwise resend the same rejected content.
+    // An upstream error frame (thrown as CodexApiError) ends the stream in a
+    // failure even though this catch swallows it: tell the caller so it is
+    // not counted as a success. A capacity frame also counts toward the
+    // account's capacity lock (src/auth/capacity-cooldown.ts).
+    if (err instanceof CodexApiError) {
+      onResponseMetadata?.({ terminalFailure: true });
+      const capacityCode = getCapacityErrorCode(err);
+      if (capacityCode && diagnostics?.accountEntryId) {
+        recordCapacityError(
+          diagnostics.accountEntryId,
+          capacityCode,
+          `rid=${formatDiagnosticValue(diagnostics.requestId)} model=${model}`,
+        );
+      }
+    }
     if (isPolicyRejection(err)) {
       onResponseMetadata?.({
         policyRejection: {

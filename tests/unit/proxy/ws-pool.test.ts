@@ -332,6 +332,27 @@ describe("PersistentWs", () => {
     expect(onDead).not.toHaveBeenCalled();
   });
 
+  it("classifies turn_rate_limit_exceeded as a 503 capacity error without evicting the pooled WS", async () => {
+    const { ws, persistent, onDead } = newPersistentWs();
+    persistent.tryAcquire();
+    const promise = persistent.send({
+      request: { type: "response.create", model: "m", instructions: "", input: [] },
+      signal: undefined,
+      onRateLimits: undefined,
+      reused: true,
+    });
+    await nextTick();
+    ws.pushMessage({
+      type: "error",
+      error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" },
+    });
+    const err = await promise.then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(CodexApiError);
+    expect((err as CodexApiError).status).toBe(503);
+    expect(persistent.isAlive()).toBe(true);
+    expect(onDead).not.toHaveBeenCalled();
+  });
+
   it("does not retry server_is_overloaded after partial output has been committed", async () => {
     const { ws, persistent, onDead } = newPersistentWs();
     persistent.tryAcquire();

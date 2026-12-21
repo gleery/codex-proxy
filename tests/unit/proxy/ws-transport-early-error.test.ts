@@ -233,6 +233,24 @@ describe("createWebSocketResponse — early-stream error rejection", () => {
     }
   });
 
+  it("rejects with CodexApiError(503) when first frame is turn_rate_limit_exceeded", async () => {
+    const promise = createWebSocketResponse("wss://test/ws", {}, BASE_REQUEST);
+    promise.catch(() => { /* asserted below */ });
+    const ws = await waitForOpen();
+
+    ws.emit("message", JSON.stringify({
+      type: "error",
+      error: { code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" },
+    }));
+
+    await expect(promise).rejects.toMatchObject({ status: 503 });
+    try {
+      await promise;
+    } catch (err) {
+      expect((err as CodexApiError).body).toContain("turn_rate_limit_exceeded");
+    }
+  });
+
   it("rejects with CodexApiError(500) when metadata is followed by an early server_error", async () => {
     const promise = createWebSocketResponse("wss://test/ws", {}, BASE_REQUEST);
     promise.catch(() => undefined);

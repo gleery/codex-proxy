@@ -6,6 +6,7 @@ import { serve } from "@hono/node-server";
 import { loadConfig, loadFingerprint, getConfig, hasLocalOverride } from "./config.js";
 import { initContext } from "./context.js";
 import { AccountPool } from "./auth/account-pool.js";
+import { configureCapacityAutoDisable } from "./auth/capacity-cooldown.js";
 import { RefreshScheduler } from "./auth/refresh-scheduler.js";
 import { KeepaliveScheduler } from "./auth/keepalive-scheduler.js";
 
@@ -150,6 +151,13 @@ export async function startServer(options?: StartOptions): Promise<ServerHandle>
     if (!refreshScheduler.isRefreshing(id)) {
       refreshScheduler.triggerRefreshNow(id);
     }
+  });
+
+  // Accounts the backend restricts (sustained capacity errors) are disabled
+  // instead of being retried; see src/auth/capacity-cooldown.ts.
+  configureCapacityAutoDisable({
+    listActiveAccountIds: () => accountPool.getActiveEntryIds(),
+    disableAccount: (id, nowMs) => accountPool.disableForCapacity(id, nowMs),
   });
 
   // Create Hono app
